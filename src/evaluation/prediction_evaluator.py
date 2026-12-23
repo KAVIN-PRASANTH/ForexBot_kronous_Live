@@ -206,7 +206,7 @@ class EnginePredictionEvaluator:
             elif pdir == "NEUTRAL":
                 neutral += 1
 
-            if self.engine_id == "COMBINED":
+            if self.engine_id in ("COMBINED", "HIGH_VOTE"):
                 if agr in ("AGREE_UP", "AGREE_DOWN"):
                     agreements += 1
                 else:
@@ -228,7 +228,7 @@ class EnginePredictionEvaluator:
         accuracy_pct = (correct / eligible_evaluated) * 100.0 if eligible_evaluated > 0 else 0.0
         errors = [float(e["abs_price_error"]) for e in evals if e.get("abs_price_error") is not None]
         coverage_pct = (eligible_evaluated / generated) * 100.0 if generated > 0 else 0.0
-        if self.engine_id == "COMBINED" and generated > 0:
+        if self.engine_id in ("COMBINED", "HIGH_VOTE") and generated > 0:
             agreement_pct = (agreements / generated) * 100.0
         else:
             agreement_pct = 0.0

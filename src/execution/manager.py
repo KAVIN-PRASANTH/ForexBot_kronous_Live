@@ -38,6 +38,16 @@ class ExecutionManager:
         self.settlement_tracker = DerivSettlementTracker(self.auth)
         self.safety_gate = ExecutionSafetyGate(self.policy, self.auth)
 
+        engine_ids = list(dict.fromkeys([
+            "KRONOS",
+            "CHRONOS",
+            "XGBOOST",
+            "LIGHTGBM",
+            "CATBOOST",
+            "COMBINED",
+            "HIGH_VOTE",
+            *list(self.policy.engines.keys()),
+        ]))
         self.ledgers: Dict[str, EngineTradeLedger] = {
             eng: EngineTradeLedger(
                 eng,
@@ -48,7 +58,7 @@ class ExecutionManager:
                     else self.settings.engine_research_budget
                 ),
             )
-            for eng in ("KRONOS", "CHRONOS", "COMBINED")
+            for eng in engine_ids
         }
 
         self.router = OrderRouter(

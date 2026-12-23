@@ -21,7 +21,11 @@ build/
 /Kronos/
 /models/kronos/
 /models/chronos/
+/models/xgboost/
+/models/lightgbm/
+/models/catboost/
 /models/hf_cache/
+catboost_info/
 *.safetensors
 *.bin
 *.pt

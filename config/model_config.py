@@ -117,8 +117,24 @@ class ChronosConfig:
 
 
 @dataclass(frozen=True)
+class TabularGBDTConfig:
+    model_key: str
+    short_name: str
+    device: str = "auto"
+    context_length: int = 120
+    prediction_length: int = 1
+    n_estimators: int = 300
+    learning_rate: float = 0.05
+    max_depth: int = 5
+    early_stopping_rounds: int = 30
+    val_fraction: float = 0.20
+    min_train_candles: int = 200
+    train_candles: int = 2000
+
+
+@dataclass(frozen=True)
 class ModelOrchestrationConfig:
-    enabled_models: List[str] = field(default_factory=lambda: ["kronos", "chronos"])
+    enabled_models: List[str] = field(default_factory=lambda: ["kronos", "chronos", "xgboost", "lightgbm", "catboost"])
     parallel_inference: bool = True
     inference_timeout_seconds: float = 30.0
     combined_decision_mode: str = "strict_agreement"

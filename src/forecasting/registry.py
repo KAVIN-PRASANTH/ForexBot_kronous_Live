@@ -5,8 +5,11 @@ from typing import Callable, Dict, Iterable, List, Optional
 
 from config.settings import Settings, get_settings
 from src.forecasting.base_predictor import BasePredictor
+from src.forecasting.catboost.predictor import CatBoostPredictorAdapter
 from src.forecasting.chronos.predictor import ChronosPredictorAdapter
 from src.forecasting.kronos.predictor import KronosPredictorAdapter
+from src.forecasting.lightgbm.predictor import LightGBMPredictorAdapter
+from src.forecasting.xgboost.predictor import XGBoostPredictorAdapter
 
 PredictorFactory = Callable[[Settings], BasePredictor]
 
@@ -16,6 +19,9 @@ class PredictorRegistry:
         self._factories: Dict[str, PredictorFactory] = {
             "kronos": lambda s: KronosPredictorAdapter(settings=s),
             "chronos": lambda s: ChronosPredictorAdapter(settings=s),
+            "xgboost": lambda s: XGBoostPredictorAdapter(settings=s),
+            "lightgbm": lambda s: LightGBMPredictorAdapter(settings=s),
+            "catboost": lambda s: CatBoostPredictorAdapter(settings=s),
         }
 
     def register(self, model_key: str, factory: PredictorFactory) -> None:

@@ -164,7 +164,7 @@ class WalkForwardBacktester:
 
 
 class MultiModelWalkForwardBacktester:
-    """Walk-forward evaluator comparing Kronos, Chronos, Combined, and agreement-only subsets."""
+    """Walk-forward evaluator comparing all active models, Combined decisions, and agreement-only subsets."""
 
     def __init__(
         self,
@@ -175,7 +175,15 @@ class MultiModelWalkForwardBacktester:
         self.predictors = {k.lower(): v for k, v in predictors.items()}
         self.settings = settings or get_settings()
         self.classifier = DirectionClassifier(self.settings.direction_neutral_threshold_pct)
-        self.decision_engine = CombinedDecisionEngine(mode=self.settings.combined_decision_mode)
+        self.decision_engine = CombinedDecisionEngine(
+            mode=self.settings.combined_decision_mode,
+            min_agreement_count=self.settings.combined_min_agreement_count,
+        )
+        self.high_vote_engine = CombinedDecisionEngine(
+            mode="majority_vote",
+            min_agreement_count=self.settings.high_vote_min_agreement_count,
+            engine_id="HIGH_VOTE",
+        )
 
     def run(
         self,
@@ -204,11 +212,24 @@ class MultiModelWalkForwardBacktester:
         if len(df) < ctx + pred_len:
             raise ValueError(f"Need at least {ctx + pred_len} candles, got {len(df)}.")
 
-        for pred in self.predictors.values():
-            pred.load_model()
+        for key, pred in self.predictors.items():
+            # Fit GBDTs strictly on pre-evaluation prefix [0..ctx-1] to prevent any future leakage
+            if hasattr(pred, "fit_in_memory") and ctx >= 70:
+                pred.fit_in_memory(
+                    df.iloc[:ctx].copy().reset_index(drop=True),
+                    symbol=symbol,
+                    interval_seconds=interval_seconds,
+                    prediction_length=pred_len,
+                )
+            else:
+                pred.load_model()
 
         rng = np.random.default_rng(seed)
-        per_engine_records: Dict[str, List[Dict[str, Any]]] = {"KRONOS": [], "CHRONOS": [], "COMBINED": []}
+        per_engine_records: Dict[str, List[Dict[str, Any]]] = {
+            k.upper(): [] for k in self.predictors.keys()
+        }
+        per_engine_records["COMBINED"] = []
+        per_engine_records["HIGH_VOTE"] = []
         agreed_indices: List[int] = []
         momentum_records: List[Dict[str, Any]] = []
         random_records: List[Dict[str, Any]] = []
@@ -244,40 +265,46 @@ class MultiModelWalkForwardBacktester:
                 prediction_length=pred_len,
             )
 
-            k_fc: Optional[StandardForecast] = None
-            c_fc: Optional[StandardForecast] = None
-            if "kronos" in self.predictors:
-                k_fc = self.predictors["kronos"].predict(req)
-                # Ensure historical timestamps aren't marked STALE during offline simulation
-                if k_fc.predicted_price is not None:
-                    k_fc.status = PredictionStatus.OK
-                per_engine_records["KRONOS"].append(
+            step_forecasts: Dict[str, Optional[StandardForecast]] = {}
+            total_latency = 0.0
+            for key, pred in self.predictors.items():
+                eng_id = key.upper()
+                fc = pred.predict(req)
+                if fc.predicted_price is not None:
+                    fc.status = PredictionStatus.OK
+                step_forecasts[eng_id] = fc
+                total_latency += float(fc.inference_latency_ms or 0.0)
+                per_engine_records[eng_id].append(
                     {
-                        "predicted_direction": k_fc.predicted_direction or "NEUTRAL",
+                        "predicted_direction": fc.predicted_direction or "NEUTRAL",
                         "actual_direction": actual_sig.direction,
-                        "inference_latency_ms": k_fc.inference_latency_ms,
-                    }
-                )
-            if "chronos" in self.predictors:
-                c_fc = self.predictors["chronos"].predict(req)
-                if c_fc.predicted_price is not None:
-                    c_fc.status = PredictionStatus.OK
-                per_engine_records["CHRONOS"].append(
-                    {
-                        "predicted_direction": c_fc.predicted_direction or "NEUTRAL",
-                        "actual_direction": actual_sig.direction,
-                        "inference_latency_ms": c_fc.inference_latency_ms,
+                        "inference_latency_ms": fc.inference_latency_ms,
                     }
                 )
 
-            # Evaluate Combined using decision timestamp strictly before target_expiry_ts for offline simulation
-            dec = self.decision_engine.decide(k_fc, c_fc, now_utc=snap.cutoff_candle_close_ts)
+            dec = self.decision_engine.decide(
+                step_forecasts,
+                now_utc=snap.cutoff_candle_close_ts,
+                expected_models=list(step_forecasts.keys()),
+            )
             comb_dir = dec.decision if dec.decision in ("UP", "DOWN") else "NEUTRAL"
             per_engine_records["COMBINED"].append(
                 {
                     "predicted_direction": comb_dir,
                     "actual_direction": actual_sig.direction,
-                    "inference_latency_ms": (k_fc.inference_latency_ms if k_fc else 0.0) + (c_fc.inference_latency_ms if c_fc else 0.0),
+                    "inference_latency_ms": total_latency,
+                }
+            )
+            hv_dec = self.high_vote_engine.decide(
+                step_forecasts,
+                now_utc=snap.cutoff_candle_close_ts,
+                expected_models=list(step_forecasts.keys()),
+            )
+            per_engine_records["HIGH_VOTE"].append(
+                {
+                    "predicted_direction": hv_dec.decision if hv_dec.decision in ("UP", "DOWN") else "NEUTRAL",
+                    "actual_direction": actual_sig.direction,
+                    "inference_latency_ms": total_latency,
                 }
             )
             if dec.decision in ("UP", "DOWN"):
@@ -289,21 +316,21 @@ class MultiModelWalkForwardBacktester:
             random_records.append(
                 {"predicted_direction": "UP" if float(rng.random()) >= 0.5 else "DOWN", "actual_direction": actual_sig.direction}
             )
-            step_rows.append(
-                {
-                    "opportunity_id": snap.opportunity_id,
-                    "target_timestamp": target_row["timestamp"].isoformat(),
-                    "reference_close": ref_close,
-                    "actual_close": actual_close,
-                    "actual_direction": actual_sig.direction,
-                    "kronos_pred": k_fc.predicted_price if k_fc else None,
-                    "kronos_dir": k_fc.predicted_direction if k_fc else None,
-                    "chronos_pred": c_fc.predicted_price if c_fc else None,
-                    "chronos_dir": c_fc.predicted_direction if c_fc else None,
-                    "combined_decision": dec.decision,
-                    "agreement_status": dec.agreement_status.value,
-                }
-            )
+
+            row_entry: Dict[str, Any] = {
+                "opportunity_id": snap.opportunity_id,
+                "target_timestamp": target_row["timestamp"].isoformat(),
+                "reference_close": ref_close,
+                "actual_close": actual_close,
+                "actual_direction": actual_sig.direction,
+            }
+            for key in self.predictors.keys():
+                fc = step_forecasts.get(key.upper())
+                row_entry[f"{key}_pred"] = fc.predicted_price if fc else None
+                row_entry[f"{key}_dir"] = fc.predicted_direction if fc else None
+            row_entry["combined_decision"] = dec.decision
+            row_entry["agreement_status"] = dec.agreement_status.value
+            step_rows.append(row_entry)
 
         total_opps = len(step_rows)
         report: Dict[str, Any] = {

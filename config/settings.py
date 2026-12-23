@@ -19,6 +19,7 @@ from config.model_config import (
     ChronosConfig,
     KronosConfig,
     ModelOrchestrationConfig,
+    TabularGBDTConfig,
     resolve_hf_repo,
 )
 
@@ -37,6 +38,9 @@ class Settings(BaseSettings):
     repositories_dir: Path = Field(default=PROJECT_ROOT / "repositories")
     kronos_repo_dir: Path = Field(default=PROJECT_ROOT / "repositories" / "Kronos")
     chronos_repo_dir: Path = Field(default=PROJECT_ROOT / "repositories" / "Chronos")
+    xgboost_repo_dir: Path = Field(default=PROJECT_ROOT / "repositories" / "XGBoost")
+    lightgbm_repo_dir: Path = Field(default=PROJECT_ROOT / "repositories" / "LightGBM")
+    catboost_repo_dir: Path = Field(default=PROJECT_ROOT / "repositories" / "CatBoost")
     models_dir: Path = Field(default=PROJECT_ROOT / "models")
     data_dir: Path = Field(default=PROJECT_ROOT / "data")
     logs_dir: Path = Field(default=PROJECT_ROOT / "logs")
@@ -58,11 +62,17 @@ class Settings(BaseSettings):
     prediction_length: int = Field(default=1, ge=1, le=120)
 
     # Engine enablement & orchestration
-    enabled_models: str = Field(default="kronos,chronos")
+    enabled_models: str = Field(default="kronos,chronos,xgboost,lightgbm,catboost")
     kronos_enabled: bool = Field(default=True)
     chronos_enabled: bool = Field(default=True)
+    xgboost_enabled: bool = Field(default=True)
+    lightgbm_enabled: bool = Field(default=True)
+    catboost_enabled: bool = Field(default=True)
     combined_enabled: bool = Field(default=True)
     combined_decision_mode: str = Field(default="strict_agreement")
+    combined_min_agreement_count: int = Field(default=3, ge=2, le=5)
+    high_vote_enabled: bool = Field(default=True)
+    high_vote_min_agreement_count: int = Field(default=3, ge=2, le=5)
     parallel_inference: bool = Field(default=True)
     inference_timeout_seconds: float = Field(default=30.0, gt=1.0, le=300.0)
 
@@ -86,6 +96,21 @@ class Settings(BaseSettings):
     chronos_use_ohlc_covariates: bool = Field(default=True)
     chronos_context_upsampling: bool = Field(default=True)
 
+    # Tabular GBDT (XGBoost, LightGBM, CatBoost) settings
+    xgboost_device: str = Field(default="auto")
+    lightgbm_device: str = Field(default="auto")
+    catboost_device: str = Field(default="auto")
+    xgboost_context_length: int = Field(default=120, ge=60, le=2048)
+    lightgbm_context_length: int = Field(default=120, ge=60, le=2048)
+    catboost_context_length: int = Field(default=120, ge=60, le=2048)
+    gbdt_n_estimators: int = Field(default=300, ge=20, le=5000)
+    gbdt_learning_rate: float = Field(default=0.05, gt=0.001, le=0.5)
+    gbdt_max_depth: int = Field(default=5, ge=2, le=12)
+    gbdt_early_stopping_rounds: int = Field(default=30, ge=5, le=200)
+    gbdt_val_fraction: float = Field(default=0.20, gt=0.05, le=0.45)
+    gbdt_min_train_candles: int = Field(default=200, ge=80, le=2000)
+    gbdt_train_candles: int = Field(default=2000, ge=200, le=10000)
+
     # Direction & paper metrics
     direction_neutral_threshold_pct: float = Field(default=0.0, ge=0.0, le=0.05)
     default_payout_rate: float = Field(default=0.80, gt=0.0, le=2.0)
@@ -94,18 +119,26 @@ class Settings(BaseSettings):
     demo_trading_enabled: bool = Field(default=True)
     kronos_demo_execution_enabled: Optional[bool] = Field(default=False)
     chronos_demo_execution_enabled: Optional[bool] = Field(default=False)
+    xgboost_demo_execution_enabled: Optional[bool] = Field(default=False)
+    lightgbm_demo_execution_enabled: Optional[bool] = Field(default=False)
+    catboost_demo_execution_enabled: Optional[bool] = Field(default=False)
     combined_demo_execution_enabled: Optional[bool] = Field(default=True)
+    high_vote_demo_execution_enabled: Optional[bool] = Field(default=True)
 
     demo_stake: float = Field(default=1.0, gt=0.0, le=100.0)
     kronos_demo_stake: Optional[float] = Field(default=None, gt=0.0, le=100.0)
     chronos_demo_stake: Optional[float] = Field(default=None, gt=0.0, le=100.0)
+    xgboost_demo_stake: Optional[float] = Field(default=None, gt=0.0, le=100.0)
+    lightgbm_demo_stake: Optional[float] = Field(default=None, gt=0.0, le=100.0)
+    catboost_demo_stake: Optional[float] = Field(default=None, gt=0.0, le=100.0)
     combined_demo_stake: Optional[float] = Field(default=None, gt=0.0, le=100.0)
+    high_vote_demo_stake: Optional[float] = Field(default=None, gt=0.0, le=100.0)
     demo_duration_seconds: int = Field(default=60, ge=0, le=86400)
 
     # Exposure & risk controls
     max_open_trades_per_engine: int = Field(default=1, ge=1, le=10)
-    max_total_open_trades: int = Field(default=3, ge=1, le=30)
-    max_total_demo_exposure: float = Field(default=3.0, gt=0.0, le=500.0)
+    max_total_open_trades: int = Field(default=6, ge=1, le=30)
+    max_total_demo_exposure: float = Field(default=6.0, gt=0.0, le=500.0)
     engine_research_budget: float = Field(default=100.0, gt=0.0)
     demo_min_predicted_move_pct: float = Field(default=0.0, ge=0.0, le=0.05)
     demo_max_daily_trades: int = Field(default=20, ge=1, le=200)
@@ -142,15 +175,14 @@ class Settings(BaseSettings):
     @property
     def enabled_model_list(self) -> List[str]:
         items = [m.strip().lower() for m in self.enabled_models.split(",") if m.strip()]
-        out: List[str] = []
-        for m in items:
-            if m == "kronos" and self.kronos_enabled:
-                out.append("kronos")
-            elif m == "chronos" and self.chronos_enabled:
-                out.append("chronos")
-            elif m not in ("kronos", "chronos"):
-                out.append(m)
-        return out
+        enable_map = {
+            "kronos": self.kronos_enabled,
+            "chronos": self.chronos_enabled,
+            "xgboost": self.xgboost_enabled,
+            "lightgbm": self.lightgbm_enabled,
+            "catboost": self.catboost_enabled,
+        }
+        return [m for m in items if enable_map.get(m, True)]
 
     @property
     def resolved_kronos_tokenizer(self) -> str:
@@ -213,6 +245,31 @@ class Settings(BaseSettings):
             context_upsampling=self.chronos_context_upsampling,
         )
 
+    def gbdt_config(self, model_key: str) -> TabularGBDTConfig:
+        key = model_key.strip().lower()
+        meta = {
+            "xgboost": ("XGBoost", self.xgboost_device, self.xgboost_context_length),
+            "lightgbm": ("LightGBM", self.lightgbm_device, self.lightgbm_context_length),
+            "catboost": ("CatBoost", self.catboost_device, self.catboost_context_length),
+        }
+        if key not in meta:
+            raise KeyError(f"Unsupported GBDT model key '{model_key}'")
+        short_name, dev, ctx = meta[key]
+        return TabularGBDTConfig(
+            model_key=key,
+            short_name=short_name,
+            device=dev,
+            context_length=int(ctx),
+            prediction_length=int(self.prediction_length),
+            n_estimators=int(self.gbdt_n_estimators),
+            learning_rate=float(self.gbdt_learning_rate),
+            max_depth=int(self.gbdt_max_depth),
+            early_stopping_rounds=int(self.gbdt_early_stopping_rounds),
+            val_fraction=float(self.gbdt_val_fraction),
+            min_train_candles=int(self.gbdt_min_train_candles),
+            train_candles=int(self.gbdt_train_candles),
+        )
+
     @property
     def orchestration_config(self) -> ModelOrchestrationConfig:
         return ModelOrchestrationConfig(
@@ -225,38 +282,66 @@ class Settings(BaseSettings):
 
     def execution_policy(self, force_demo_trade: Optional[bool] = None) -> GlobalExecutionPolicy:
         master_demo = self.demo_trading_enabled if force_demo_trade is None else bool(force_demo_trade)
-        k_exec = master_demo and (
-            False if self.kronos_demo_execution_enabled is None else self.kronos_demo_execution_enabled
-        )
-        c_exec = master_demo and (
-            False if self.chronos_demo_execution_enabled is None else self.chronos_demo_execution_enabled
-        )
-        m_exec = master_demo and (
-            True if self.combined_demo_execution_enabled is None else self.combined_demo_execution_enabled
-        )
         dur = self.effective_duration_seconds
+        enabled_list = self.enabled_model_list
+
+        def _exec_flag(val: Optional[bool], default_val: bool) -> bool:
+            return master_demo and (default_val if val is None else bool(val))
+
         engines = {
             "KRONOS": EngineExecutionPolicy(
                 engine_id="KRONOS",
-                enabled=self.kronos_enabled and "kronos" in self.enabled_model_list,
-                demo_execution_enabled=k_exec,
+                enabled=self.kronos_enabled and "kronos" in enabled_list,
+                demo_execution_enabled=_exec_flag(self.kronos_demo_execution_enabled, False),
                 stake=float(self.kronos_demo_stake if self.kronos_demo_stake is not None else self.demo_stake),
                 duration_seconds=dur,
                 research_budget=self.engine_research_budget,
             ),
             "CHRONOS": EngineExecutionPolicy(
                 engine_id="CHRONOS",
-                enabled=self.chronos_enabled and "chronos" in self.enabled_model_list,
-                demo_execution_enabled=c_exec,
+                enabled=self.chronos_enabled and "chronos" in enabled_list,
+                demo_execution_enabled=_exec_flag(self.chronos_demo_execution_enabled, False),
                 stake=float(self.chronos_demo_stake if self.chronos_demo_stake is not None else self.demo_stake),
+                duration_seconds=dur,
+                research_budget=self.engine_research_budget,
+            ),
+            "XGBOOST": EngineExecutionPolicy(
+                engine_id="XGBOOST",
+                enabled=self.xgboost_enabled and "xgboost" in enabled_list,
+                demo_execution_enabled=_exec_flag(self.xgboost_demo_execution_enabled, False),
+                stake=float(self.xgboost_demo_stake if self.xgboost_demo_stake is not None else self.demo_stake),
+                duration_seconds=dur,
+                research_budget=self.engine_research_budget,
+            ),
+            "LIGHTGBM": EngineExecutionPolicy(
+                engine_id="LIGHTGBM",
+                enabled=self.lightgbm_enabled and "lightgbm" in enabled_list,
+                demo_execution_enabled=_exec_flag(self.lightgbm_demo_execution_enabled, False),
+                stake=float(self.lightgbm_demo_stake if self.lightgbm_demo_stake is not None else self.demo_stake),
+                duration_seconds=dur,
+                research_budget=self.engine_research_budget,
+            ),
+            "CATBOOST": EngineExecutionPolicy(
+                engine_id="CATBOOST",
+                enabled=self.catboost_enabled and "catboost" in enabled_list,
+                demo_execution_enabled=_exec_flag(self.catboost_demo_execution_enabled, False),
+                stake=float(self.catboost_demo_stake if self.catboost_demo_stake is not None else self.demo_stake),
                 duration_seconds=dur,
                 research_budget=self.engine_research_budget,
             ),
             "COMBINED": EngineExecutionPolicy(
                 engine_id="COMBINED",
-                enabled=self.combined_enabled and self.kronos_enabled and self.chronos_enabled,
-                demo_execution_enabled=m_exec,
+                enabled=self.combined_enabled and len(enabled_list) >= 2,
+                demo_execution_enabled=_exec_flag(self.combined_demo_execution_enabled, True),
                 stake=float(self.combined_demo_stake if self.combined_demo_stake is not None else self.demo_stake),
+                duration_seconds=dur,
+                research_budget=self.engine_research_budget,
+            ),
+            "HIGH_VOTE": EngineExecutionPolicy(
+                engine_id="HIGH_VOTE",
+                enabled=self.high_vote_enabled and len(enabled_list) >= 2,
+                demo_execution_enabled=_exec_flag(self.high_vote_demo_execution_enabled, True),
+                stake=float(self.high_vote_demo_stake if self.high_vote_demo_stake is not None else self.demo_stake),
                 duration_seconds=dur,
                 research_budget=self.engine_research_budget,
             ),
@@ -283,6 +368,21 @@ class Settings(BaseSettings):
     @property
     def chronos_cache_dir(self) -> Path:
         return self.models_dir / "chronos"
+
+    @property
+    def xgboost_cache_dir(self) -> Path:
+        return self.models_dir / "xgboost"
+
+    @property
+    def lightgbm_cache_dir(self) -> Path:
+        return self.models_dir / "lightgbm"
+
+    @property
+    def catboost_cache_dir(self) -> Path:
+        return self.models_dir / "catboost"
+
+    def model_cache_dir(self, model_key: str) -> Path:
+        return self.models_dir / model_key.strip().lower()
 
     @property
     def hf_cache_dir(self) -> Path:
@@ -320,6 +420,9 @@ class Settings(BaseSettings):
             self.models_dir,
             self.kronos_cache_dir,
             self.chronos_cache_dir,
+            self.xgboost_cache_dir,
+            self.lightgbm_cache_dir,
+            self.catboost_cache_dir,
             self.hf_cache_dir,
             self.data_dir,
             self.historical_data_dir,
@@ -329,7 +432,7 @@ class Settings(BaseSettings):
             self.trades_data_dir,
             self.logs_dir,
         ]
-        for eng in ("kronos", "chronos", "combined"):
+        for eng in ("kronos", "chronos", "xgboost", "lightgbm", "catboost", "combined", "high_vote"):
             dirs.append(self.engine_predictions_dir(eng))
             dirs.append(self.engine_trades_dir(eng))
         for path in dirs:

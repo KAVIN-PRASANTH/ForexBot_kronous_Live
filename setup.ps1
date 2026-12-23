@@ -78,7 +78,34 @@ if (-not (Test-Path (Join-Path $ChronosDir "src\chronos\__init__.py"))) {
     git clone https://github.com/amazon-science/chronos-forecasting $ChronosDir
     if ($LASTEXITCODE -ne 0) { throw "Failed to clone Chronos repository." }
 } else {
-    Write-Host "[2/6] Official Chronos repository present at $ChronosDir" -ForegroundColor Green
+    Write-Host "[2/6] Official Amazon Chronos repository present at $ChronosDir" -ForegroundColor Green
+}
+
+$XgbDir = Join-Path $ReposDir "XGBoost"
+if (-not (Test-Path (Join-Path $XgbDir "python-package\pyproject.toml"))) {
+    Write-Host "[2/6] Cloning official XGBoost repository..." -ForegroundColor Yellow
+    git clone --depth 1 https://github.com/dmlc/xgboost $XgbDir
+    if ($LASTEXITCODE -ne 0) { throw "Failed to clone XGBoost repository." }
+} else {
+    Write-Host "[2/6] Official XGBoost repository present at $XgbDir" -ForegroundColor Green
+}
+
+$LgbDir = Join-Path $ReposDir "LightGBM"
+if (-not (Test-Path (Join-Path $LgbDir "python-package\pyproject.toml"))) {
+    Write-Host "[2/6] Cloning official LightGBM repository..." -ForegroundColor Yellow
+    git clone --depth 1 https://github.com/microsoft/LightGBM $LgbDir
+    if ($LASTEXITCODE -ne 0) { throw "Failed to clone LightGBM repository." }
+} else {
+    Write-Host "[2/6] Official LightGBM repository present at $LgbDir" -ForegroundColor Green
+}
+
+$CbDir = Join-Path $ReposDir "CatBoost"
+if (-not (Test-Path (Join-Path $CbDir "catboost\python-package\setup.py"))) {
+    Write-Host "[2/6] Cloning official CatBoost repository..." -ForegroundColor Yellow
+    git clone --depth 1 https://github.com/catboost/catboost $CbDir
+    if ($LASTEXITCODE -ne 0) { throw "Failed to clone CatBoost repository." }
+} else {
+    Write-Host "[2/6] Official CatBoost repository present at $CbDir" -ForegroundColor Green
 }
 
 # 5. Install Python dependencies + Chronos editable package
@@ -136,6 +163,10 @@ cp = resolve_or_download_chronos_dir(settings.chronos_model, settings)
 print(f'[CHRONOS READY] {settings.chronos_model} -> {cp}')
 "@
     if ($LASTEXITCODE -ne 0) { throw "Model preparation failed." }
+
+    Write-Host "[5/6] Ensuring XGBoost, LightGBM, and CatBoost initial models are trained..." -ForegroundColor Yellow
+    & $VenvPython -m main train
+    if ($LASTEXITCODE -ne 0) { throw "Tabular model training failed." }
 } else {
     Write-Host "[5/6] Skipping model download (-SkipModelDownload)" -ForegroundColor Yellow
 }

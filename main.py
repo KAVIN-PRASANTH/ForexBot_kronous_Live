@@ -22,15 +22,21 @@ from src.dashboard.terminal_ui import MultiModelDashboardState, render_multi_mod
 from src.deriv.client import DerivWebSocketClient
 from src.deriv.historical import DerivHistoricalFetcher
 from src.deriv.live_feed import DerivLiveFeed
+from src.engines.catboost_engine import CatBoostEngine
 from src.engines.chronos_engine import ChronosEngine
 from src.engines.combined_engine import CombinedEngine
+from src.engines.high_vote_engine import HighVoteEngine
 from src.engines.kronos_engine import KronosEngine
+from src.engines.lightgbm_engine import LightGBMEngine
+from src.engines.xgboost_engine import XGBoostEngine
 from src.evaluation.backtest import MultiModelWalkForwardBacktester
 from src.evaluation.comparison import build_engine_comparison
 from src.execution.deriv_demo import DerivDemoExecutor
 from src.execution.manager import ExecutionManager
 from src.forecasting.manager import ForecastManager
 from src.forecasting.registry import PredictorRegistry
+from src.forecasting.schemas import StandardForecast
+from src.forecasting.tabular.trainer import SUPPORTED_GBDT_KEYS, train_all_tabular_models, train_tabular_model
 from src.market_data.candle_builder import Candle
 from src.market_data.dispatcher import MarketDataDispatcher, MarketSnapshot
 from src.market_data.rolling_buffer import RollingCandleBuffer
@@ -38,6 +44,14 @@ from src.storage.migration import migrate_legacy_kronos_data, reset_saved_data
 from src.utils.logger import configure_logging, get_logger
 
 logger = get_logger("main")
+
+INDIVIDUAL_ENGINE_CLASSES = {
+    "KRONOS": KronosEngine,
+    "CHRONOS": ChronosEngine,
+    "XGBOOST": XGBoostEngine,
+    "LIGHTGBM": LightGBMEngine,
+    "CATBOOST": CatBoostEngine,
+}
 
 
 def _apply_mode_policy(
@@ -54,16 +68,17 @@ def _apply_mode_policy(
     for eng_id, ep in base_policy.engines.items():
         enabled = ep.enabled
         demo_exec = ep.demo_execution_enabled and not forecast_only
-        if mode_norm == "kronos":
-            enabled = eng_id == "KRONOS"
-            demo_exec = demo_exec and eng_id == "KRONOS"
-        elif mode_norm == "chronos":
-            enabled = eng_id == "CHRONOS"
-            demo_exec = demo_exec and eng_id == "CHRONOS"
+        if mode_norm in ("kronos", "chronos", "xgboost", "lightgbm", "catboost"):
+            target_eng = mode_norm.upper()
+            enabled = eng_id == target_eng
+            demo_exec = demo_exec and eng_id == target_eng
         elif mode_norm == "combined":
-            # Both predictors remain enabled for forecasting/stats; only COMBINED executes demo orders
+            # All individual predictors remain enabled for forecasting/stats; only COMBINED executes demo orders
             enabled = True
             demo_exec = demo_exec and eng_id == "COMBINED"
+        elif mode_norm == "high_vote":
+            enabled = True
+            demo_exec = demo_exec and eng_id == "HIGH_VOTE"
 
         updated_engines[eng_id] = EngineExecutionPolicy(
             engine_id=eng_id,
@@ -93,9 +108,9 @@ def _apply_mode_policy(
 def _sync_state_from_engines(
     state: MultiModelDashboardState,
     exec_mgr: ExecutionManager,
-    kronos_engine: KronosEngine,
-    chronos_engine: ChronosEngine,
-    combined_engine: CombinedEngine,
+    model_engines: Dict[str, Any],
+    combined_engine: Optional[CombinedEngine],
+    high_vote_engine: Optional[HighVoteEngine] = None,
 ) -> None:
     acct_sum = exec_mgr.shared_account_summary()
     state.account_verified = bool(acct_sum["verified"])
@@ -111,28 +126,22 @@ def _sync_state_from_engines(
     else:
         state.account_mode = "DEMO UNVERIFIED (PURCHASES BLOCKED)"
 
-    state.pred_summaries = {
-        "KRONOS": kronos_engine.pred_eval.summary(),
-        "CHRONOS": chronos_engine.pred_eval.summary(),
-        "COMBINED": combined_engine.pred_eval.summary(),
+    state.engine_demo_exec = {
+        eng_id: bool(ep.enabled and ep.demo_execution_enabled)
+        for eng_id, ep in exec_mgr.policy.engines.items()
     }
-    state.trade_summaries = {
-        "KRONOS": kronos_engine.trade_eval.summary(),
-        "CHRONOS": chronos_engine.trade_eval.summary(),
-        "COMBINED": combined_engine.trade_eval.summary(),
-    }
-    state.comparison = build_engine_comparison(
-        {
-            "KRONOS": kronos_engine.pred_eval,
-            "CHRONOS": chronos_engine.pred_eval,
-            "COMBINED": combined_engine.pred_eval,
-        },
-        {
-            "KRONOS": kronos_engine.trade_eval,
-            "CHRONOS": chronos_engine.trade_eval,
-            "COMBINED": combined_engine.trade_eval,
-        },
-    )
+    pred_evals = {eng_id: eng.pred_eval for eng_id, eng in model_engines.items()}
+    trade_evals = {eng_id: eng.trade_eval for eng_id, eng in model_engines.items()}
+    if combined_engine is not None:
+        pred_evals["COMBINED"] = combined_engine.pred_eval
+        trade_evals["COMBINED"] = combined_engine.trade_eval
+    if high_vote_engine is not None:
+        pred_evals["HIGH_VOTE"] = high_vote_engine.pred_eval
+        trade_evals["HIGH_VOTE"] = high_vote_engine.trade_eval
+
+    state.pred_summaries = {eng_id: ev.summary() for eng_id, ev in pred_evals.items()}
+    state.trade_summaries = {eng_id: ev.summary() for eng_id, ev in trade_evals.items()}
+    state.comparison = build_engine_comparison(pred_evals, trade_evals)
 
 
 async def run_live(args: argparse.Namespace) -> int:
@@ -161,10 +170,8 @@ async def run_live(args: argparse.Namespace) -> int:
     configure_logging(settings.log_level, settings.logs_dir, console=not use_tui)
 
     # Determine which underlying predictors are needed
-    if mode == "kronos":
-        model_keys = ["kronos"]
-    elif mode == "chronos":
-        model_keys = ["chronos"]
+    if mode in ("kronos", "chronos", "xgboost", "lightgbm", "catboost"):
+        model_keys = [mode]
     else:
         model_keys = settings.enabled_model_list
 
@@ -182,7 +189,7 @@ async def run_live(args: argparse.Namespace) -> int:
     )
 
     state = MultiModelDashboardState(settings=settings, interval_seconds=interval_sec)
-    state.last_note = "Loading models (Kronos & Chronos)..."
+    state.last_note = "Loading AI models..."
 
     console = Console()
     live_ctx: Optional[Live] = None
@@ -200,7 +207,7 @@ async def run_live(args: argparse.Namespace) -> int:
 
     try:
         if use_tui:
-            console.print("[cyan]Loading AI models (Kronos & Chronos)...[/cyan]")
+            console.print("[cyan]Loading 5-model cohort (Kronos, Chronos, XGBoost, LightGBM, CatBoost)...[/cyan]")
         state.model_health = forecast_mgr.load_all()
 
         if use_tui:
@@ -228,88 +235,180 @@ async def run_live(args: argparse.Namespace) -> int:
         latest_ts = buffer.latest_timestamp()
         state.latest_tick_ts = latest_ts.to_pydatetime() if latest_ts is not None else None
 
-        kronos_engine = KronosEngine(
-            symbol=live_feed.symbol,
-            interval_seconds=interval_sec,
-            settings=settings,
-            policy=policy.engines["KRONOS"],
-            execution_manager=exec_mgr,
-        )
-        chronos_engine = ChronosEngine(
-            symbol=live_feed.symbol,
-            interval_seconds=interval_sec,
-            settings=settings,
-            policy=policy.engines["CHRONOS"],
-            execution_manager=exec_mgr,
-        )
+        # Auto-train any GBDT predictors that lack saved artifacts for this symbol/interval
+        untrained_gbdt = [
+            mk for mk in model_keys
+            if mk in SUPPORTED_GBDT_KEYS and getattr(predictors[mk], "loaded", None) is None
+        ]
+        if untrained_gbdt:
+            state.last_note = f"Training tabular models ({', '.join(untrained_gbdt)})..."
+            _refresh_ui(force=True)
+            train_count = max(settings.gbdt_train_candles, hist_count)
+            train_df, _ = await live_feed.fetcher.fetch_candles(
+                live_feed.symbol,
+                interval_seconds=interval_sec,
+                count=train_count,
+                drop_incomplete_last=True,
+                is_24_7=live_feed.symbol_info.is_24_7 if live_feed.symbol_info else None,
+            )
+            for mk in untrained_gbdt:
+                try:
+                    _, bundle = train_tabular_model(
+                        mk,
+                        train_df,
+                        settings=settings,
+                        symbol=live_feed.symbol,
+                        interval_seconds=interval_sec,
+                        prediction_length=pred_len,
+                        save_artifacts=True,
+                    )
+                    predictors[mk].loaded = bundle  # type: ignore[attr-defined]
+                    state.model_health[mk] = predictors[mk].health_check()
+                except Exception as exc:
+                    logger.error("Startup training failed for %s: %s", mk, exc, exc_info=True)
+
+        model_engines: Dict[str, Any] = {
+            mk.upper(): INDIVIDUAL_ENGINE_CLASSES[mk.upper()](
+                symbol=live_feed.symbol,
+                interval_seconds=interval_sec,
+                settings=settings,
+                policy=policy.engines[mk.upper()],
+                execution_manager=exec_mgr,
+            )
+            for mk in model_keys
+            if mk.upper() in INDIVIDUAL_ENGINE_CLASSES and mk.upper() in policy.engines
+        }
         combined_engine = CombinedEngine(
             decision_mode=settings.combined_decision_mode,
+            min_agreement_count=settings.combined_min_agreement_count,
             symbol=live_feed.symbol,
             interval_seconds=interval_sec,
             settings=settings,
             policy=policy.engines["COMBINED"],
             execution_manager=exec_mgr,
         )
+        high_vote_engine = HighVoteEngine(
+            min_agreement_count=settings.high_vote_min_agreement_count,
+            symbol=live_feed.symbol,
+            interval_seconds=interval_sec,
+            settings=settings,
+            policy=policy.engines["HIGH_VOTE"],
+            execution_manager=exec_mgr,
+        )
 
         # Evaluate any pending predictions against freshly loaded history
         hist_df = buffer.to_dataframe()
-        kronos_engine.evaluate_closed_candles(hist_df)
-        chronos_engine.evaluate_closed_candles(hist_df)
+        for eng in model_engines.values():
+            eng.evaluate_closed_candles(hist_df)
         combined_engine.evaluate_closed_candles(hist_df)
+        high_vote_engine.evaluate_closed_candles(hist_df)
 
         dispatcher = MarketDataDispatcher()
 
+        def _has_due_open_contracts() -> bool:
+            now_check = datetime.now(timezone.utc)
+            for ledger in exec_mgr.ledgers.values():
+                for rec in ledger.open_records():
+                    exp_raw = rec.get("actual_expiry_timestamp") or rec.get("expiry_timestamp")
+                    if not exp_raw:
+                        return True
+                    try:
+                        exp_dt = datetime.fromisoformat(str(exp_raw))
+                        if exp_dt.tzinfo is None:
+                            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                        if now_check >= exp_dt:
+                            return True
+                    except ValueError:
+                        return True
+            return False
+
         async def _evaluate_and_trade_snapshot(snap: MarketSnapshot, *, execute_trades: bool) -> None:
-            forecasts = await forecast_mgr.predict_all(snap, skip_if_busy=True)
-            k_fc = forecasts.get("kronos")
-            c_fc = forecasts.get("chronos")
+            def _on_model_done(key: str, fc: StandardForecast) -> None:
+                eng_id = key.upper()
+                state.forecasts[eng_id] = fc
+                if eng_id == "KRONOS":
+                    state.kronos_forecast = fc
+                elif eng_id == "CHRONOS":
+                    state.chronos_forecast = fc
+                if eng_id in model_engines:
+                    model_engines[eng_id].last_forecast = fc
+                    model_engines[eng_id].pred_eval.record_forecast(fc)
+                    state.pred_summaries[eng_id] = model_engines[eng_id].pred_eval.summary()
+                _refresh_ui(force=True)
 
-            if k_fc is not None:
-                state.kronos_forecast = k_fc
-                if execute_trades:
-                    await kronos_engine.process_forecast(k_fc)
-                else:
-                    kronos_engine.last_forecast = k_fc
-                    kronos_engine.pred_eval.record_forecast(k_fc)
+            forecasts = await forecast_mgr.predict_all(snap, skip_if_busy=True, on_result=_on_model_done)
+            forecasts_by_eng: Dict[str, Optional[StandardForecast]] = {}
 
-            if c_fc is not None:
-                state.chronos_forecast = c_fc
-                if execute_trades:
-                    await chronos_engine.process_forecast(c_fc)
-                else:
-                    chronos_engine.last_forecast = c_fc
-                    chronos_engine.pred_eval.record_forecast(c_fc)
+            for key in model_keys:
+                eng_id = key.upper()
+                fc = forecasts.get(key)
+                forecasts_by_eng[eng_id] = fc
+                if fc is not None and eng_id in model_engines:
+                    state.forecasts[eng_id] = fc
+                    if execute_trades:
+                        await model_engines[eng_id].process_forecast(fc)
+                    else:
+                        model_engines[eng_id].last_forecast = fc
+                        model_engines[eng_id].pred_eval.record_forecast(fc)
 
-            if policy.engines["COMBINED"].enabled:
+            expected_engs = [mk.upper() for mk in model_keys if mk.upper() in model_engines]
+            if policy.engines["COMBINED"].enabled and len(expected_engs) >= 2:
                 if execute_trades:
-                    dec, _ = await combined_engine.process_pair(k_fc, c_fc)
+                    dec, _ = await combined_engine.process_forecasts(
+                        forecasts_by_eng,
+                        expected_models=expected_engs,
+                    )
                 else:
-                    dec = combined_engine.decision_engine.decide(k_fc, c_fc)
+                    dec = combined_engine.decision_engine.decide(
+                        forecasts_by_eng,
+                        expected_models=expected_engs,
+                    )
                     combined_engine.last_decision = dec
                     combined_engine.pred_eval.record_combined_decision(dec)
                 state.combined_decision = dec
 
-            _sync_state_from_engines(state, exec_mgr, kronos_engine, chronos_engine, combined_engine)
+            if policy.engines["HIGH_VOTE"].enabled and len(expected_engs) >= 2:
+                if execute_trades:
+                    hv_dec, _ = await high_vote_engine.process_forecasts(
+                        forecasts_by_eng,
+                        expected_models=expected_engs,
+                    )
+                else:
+                    hv_dec = high_vote_engine.decision_engine.decide(
+                        forecasts_by_eng,
+                        expected_models=expected_engs,
+                    )
+                    high_vote_engine.last_decision = hv_dec
+                    high_vote_engine.pred_eval.record_combined_decision(hv_dec)
+                state.high_vote_decision = hv_dec
+
+            _sync_state_from_engines(state, exec_mgr, model_engines, combined_engine, high_vote_engine)
+            _refresh_ui(force=True)
             if not use_tui:
+                short_tag = {"KRONOS": "K", "CHRONOS": "C", "XGBOOST": "X", "LIGHTGBM": "L", "CATBOOST": "B"}
+                votes_str = " ".join(
+                    f"{short_tag.get(k, k[0])}={forecasts_by_eng[k].predicted_direction if forecasts_by_eng.get(k) else '--'}"
+                    for k in expected_engs
+                )
                 logger.info(
-                    "Opp=%s | K=%s | C=%s | Comb=%s (%s)",
+                    "Opp=%s | %s | Comb=%s | HiVote=%s",
                     snap.opportunity_id,
-                    k_fc.predicted_direction if k_fc else "--",
-                    c_fc.predicted_direction if c_fc else "--",
+                    votes_str,
                     state.combined_decision.decision if state.combined_decision else "--",
-                    state.combined_decision.reason if state.combined_decision else "",
+                    state.high_vote_decision.decision if state.high_vote_decision else "--",
                 )
 
         # Wait until the currently running live candle closes before generating predictions
         state.last_note = "Waiting for candle close..."
-        _sync_state_from_engines(state, exec_mgr, kronos_engine, chronos_engine, combined_engine)
+        _sync_state_from_engines(state, exec_mgr, model_engines, combined_engine, high_vote_engine)
         _refresh_ui(force=True)
 
         closed_candles_seen = 0
         last_settle_check = datetime.now(timezone.utc)
 
         async def _handle_snapshot(snap: MarketSnapshot) -> None:
-            await exec_mgr.settle_due_contracts()
+            if _has_due_open_contracts():
+                await exec_mgr.settle_due_contracts()
             await _evaluate_and_trade_snapshot(snap, execute_trades=True)
 
         dispatcher.subscribe(_handle_snapshot)
@@ -321,10 +420,13 @@ async def run_live(args: argparse.Namespace) -> int:
             state.historical_candles = len(buf)
             df_now = buf.to_dataframe()
 
-            kronos_engine.evaluate_closed_candles(df_now)
-            chronos_engine.evaluate_closed_candles(df_now)
+            for eng in model_engines.values():
+                eng.evaluate_closed_candles(df_now)
             combined_engine.evaluate_closed_candles(df_now)
+            high_vote_engine.evaluate_closed_candles(df_now)
 
+            # Reflect updated closed-candle Sig W/L immediately before inference starts
+            _sync_state_from_engines(state, exec_mgr, model_engines, combined_engine, high_vote_engine)
             state.last_note = f"Candle closed {candle.timestamp.strftime('%H:%M:%S UTC')}; running models..."
             _refresh_ui(force=True)
 
@@ -356,7 +458,7 @@ async def run_live(args: argparse.Namespace) -> int:
                     settled = await exec_mgr.settle_due_contracts()
                     if settled:
                         settled_any = True
-                        _sync_state_from_engines(state, exec_mgr, kronos_engine, chronos_engine, combined_engine)
+                        _sync_state_from_engines(state, exec_mgr, model_engines, combined_engine, high_vote_engine)
 
             if live_ctx:
                 _refresh_ui(force=settled_any)
@@ -411,7 +513,10 @@ async def run_backtest(args: argparse.Namespace) -> int:
     step = int(args.step or 5)
 
     mode = str(getattr(args, "mode", "all") or "all").lower()
-    model_keys = ["kronos"] if mode == "kronos" else (["chronos"] if mode == "chronos" else settings.enabled_model_list)
+    if mode in ("kronos", "chronos", "xgboost", "lightgbm", "catboost"):
+        model_keys = [mode]
+    else:
+        model_keys = settings.enabled_model_list
     registry = PredictorRegistry()
     predictors = registry.create_enabled(model_keys, settings)
 
@@ -449,6 +554,66 @@ async def run_backtest(args: argparse.Namespace) -> int:
     finally:
         for p in predictors.values():
             p.unload_model()
+
+
+async def run_train(args: argparse.Namespace) -> int:
+    settings = get_settings()
+    settings.assert_research_only()
+    configure_logging(settings.log_level, settings.logs_dir, console=True)
+
+    symbol_arg = args.symbol or settings.deriv_symbol or "R_100"
+    interval_sec = int(args.interval or settings.candle_interval_seconds)
+    pred_len = int(args.pred_len or settings.prediction_length)
+    candle_count = int(args.candles or settings.gbdt_train_candles)
+    models = [m.lower() for m in (args.models or list(SUPPORTED_GBDT_KEYS))]
+
+    if args.csv_path:
+        df = pd.read_csv(args.csv_path)
+        ts_col = "timestamp" if "timestamp" in df.columns else "timestamps"
+        df["timestamp"] = pd.to_datetime(df[ts_col], utc=True)
+        resolved_sym = symbol_arg or Path(args.csv_path).stem
+    else:
+        async with DerivWebSocketClient(settings=settings) as client:
+            info = await client.resolve_symbol(symbol_arg)
+            resolved_sym = info.symbol
+            fetcher = DerivHistoricalFetcher(client)
+            df, report = await fetcher.fetch_candles(
+                resolved_sym,
+                interval_seconds=interval_sec,
+                count=candle_count,
+                drop_incomplete_last=True,
+                is_24_7=info.is_24_7,
+            )
+            logger.info(
+                "Fetched %d completed %ds candles for %s training (missing=%d).",
+                len(df),
+                interval_sec,
+                resolved_sym,
+                report.missing_intervals,
+            )
+
+    results = train_all_tabular_models(
+        df,
+        settings=settings,
+        symbol=resolved_sym,
+        interval_seconds=interval_sec,
+        prediction_length=pred_len,
+        model_keys=models,
+        save_artifacts=True,
+    )
+    print(
+        json.dumps(
+            {
+                "symbol": resolved_sym,
+                "interval_seconds": interval_sec,
+                "prediction_length": pred_len,
+                "total_candles": len(df),
+                "models": {k: v.to_dict() for k, v in results.items()},
+            },
+            indent=2,
+        )
+    )
+    return 0
 
 
 async def run_check(args: argparse.Namespace) -> int:
@@ -658,7 +823,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     live_p.add_argument("--interval", type=int, default=None, help="Candle interval in seconds (30, 60, 300)")
     live_p.add_argument("--candles", type=int, default=None, help="Historical candle count (default 400)")
     live_p.add_argument("--pred-len", type=int, default=None, help="Prediction length in candles")
-    live_p.add_argument("--mode", default="all", choices=["all", "kronos", "chronos", "combined"], help="Engine execution mode")
+    live_p.add_argument(
+        "--mode",
+        default="all",
+        choices=["all", "kronos", "chronos", "xgboost", "lightgbm", "catboost", "combined", "high_vote"],
+        help="Engine execution mode",
+    )
     live_p.add_argument("--forecast-only", "--no-trade", dest="forecast_only", action="store_true", help="Forecast and evaluate without placing demo trades")
     live_p.add_argument("--demo-trade", action="store_true", help="Enable demo contract execution")
     live_p.add_argument("--stake", type=float, default=None, help="Override demo stake (USD)")
@@ -674,12 +844,31 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     bt_p.add_argument("--total-candles", type=int, default=None, help="Total historical candles to fetch")
     bt_p.add_argument("--context", type=int, default=None, help="Lookback context length")
     bt_p.add_argument("--pred-len", type=int, default=None, help="Prediction horizon steps")
-    bt_p.add_argument("--mode", default="all", choices=["all", "kronos", "chronos"], help="Models to evaluate")
+    bt_p.add_argument(
+        "--mode",
+        default="all",
+        choices=["all", "kronos", "chronos", "xgboost", "lightgbm", "catboost"],
+        help="Models to evaluate",
+    )
     bt_p.add_argument("--step", type=int, default=5, help="Walk-forward stride in bars")
     bt_p.add_argument("--payout", type=float, default=None, help="Simulated binary payout rate")
     bt_p.add_argument("--csv-path", default=None, help="Optional local CSV instead of live Deriv fetch")
 
-    chk_p = sub.add_parser("check", help="Validate config, Kronos & Chronos models, and Deriv demo account")
+    tr_p = sub.add_parser("train", help="Train XGBoost, LightGBM, and CatBoost on historical Deriv OHLC data")
+    tr_p.add_argument("--symbol", default=None, help="Deriv symbol or alias (default from .env)")
+    tr_p.add_argument("--interval", type=int, default=None, help="Candle interval in seconds")
+    tr_p.add_argument("--candles", type=int, default=None, help="Historical candle count for training (default 2000)")
+    tr_p.add_argument("--pred-len", type=int, default=None, help="Prediction horizon in bars")
+    tr_p.add_argument(
+        "--models",
+        nargs="+",
+        default=None,
+        choices=["xgboost", "lightgbm", "catboost"],
+        help="Subset of GBDT models to train",
+    )
+    tr_p.add_argument("--csv-path", default=None, help="Optional local CSV instead of live Deriv fetch")
+
+    chk_p = sub.add_parser("check", help="Validate config, all 5 AI models, and Deriv demo account")
     chk_p.add_argument("--symbol", default=None, help="Optional Deriv symbol to probe")
 
     sym_p = sub.add_parser("symbols", help="List dynamically discovered Deriv symbols")
@@ -722,6 +911,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             return asyncio.run(run_live(args))
         if cmd == "backtest":
             return asyncio.run(run_backtest(args))
+        if cmd == "train":
+            return asyncio.run(run_train(args))
         if cmd == "check":
             return asyncio.run(run_check(args))
         if cmd == "symbols":

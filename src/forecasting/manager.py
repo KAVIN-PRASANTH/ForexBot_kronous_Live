@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from typing import Dict, Iterable, Optional
+from typing import Awaitable, Callable, Dict, Iterable, Optional
 
 from config.settings import Settings, get_settings
 from src.forecasting.base_predictor import BasePredictor
@@ -67,6 +68,8 @@ class ForecastManager:
             return self.settings.effective_kronos_context
         if key == "chronos":
             return self.settings.chronos_context_length
+        if key in ("xgboost", "lightgbm", "catboost"):
+            return self.settings.gbdt_config(key).context_length
         return self.settings.historical_candle_count
 
     def _build_request(self, key: str, snapshot: MarketSnapshot) -> ForecastRequest:
@@ -132,24 +135,39 @@ class ForecastManager:
         timeout_seconds: Optional[float] = None,
         skip_if_busy: bool = True,
         allow_expired: bool = False,
+        on_result: Optional[Callable[[str, StandardForecast], Any]] = None,
     ) -> StandardForecast:
         predictor = self.predictors[key]
         req = self._build_request(key, snapshot)
         lock = self._locks[key]
         executor = self._executors[key]
 
+        async def _notify(fc: StandardForecast) -> StandardForecast:
+            if on_result is not None:
+                try:
+                    cb_res = on_result(key, fc)
+                    if inspect.isawaitable(cb_res):
+                        await cb_res
+                except Exception as cb_exc:
+                    logger.debug("on_result callback failed for '%s': %s", key, cb_exc)
+            return fc
+
         if skip_if_busy and lock.locked():
             logger.warning("Skipping overlapping inference for '%s' on %s.", key, snapshot.opportunity_id)
-            return self._make_error_forecast(
-                key, predictor, req, status=PredictionStatus.SKIPPED, reason="Previous inference still running"
+            return await _notify(
+                self._make_error_forecast(
+                    key, predictor, req, status=PredictionStatus.SKIPPED, reason="Previous inference still running"
+                )
             )
 
         enqueued_t = time.perf_counter()
         async with lock:
             now_utc = datetime.now(timezone.utc)
             if not allow_expired and now_utc >= req.target_expiry_ts:
-                return self._make_error_forecast(
-                    key, predictor, req, status=PredictionStatus.STALE, reason="Opportunity already expired before inference"
+                return await _notify(
+                    self._make_error_forecast(
+                        key, predictor, req, status=PredictionStatus.STALE, reason="Opportunity already expired before inference"
+                    )
                 )
 
             loop = asyncio.get_running_loop()
@@ -165,23 +183,27 @@ class ForecastManager:
                 forecast, _ = await asyncio.wait_for(loop.run_in_executor(executor, _exec), timeout=timeout)
             except asyncio.TimeoutError:
                 logger.error("Model '%s' exceeded inference deadline (%.1fs).", key, timeout)
-                return self._make_error_forecast(
-                    key,
-                    predictor,
-                    req,
-                    status=PredictionStatus.FAILED,
-                    reason=f"Inference timeout after {timeout:.1f}s",
-                    queue_delay_ms=(time.perf_counter() - enqueued_t) * 1000.0,
+                return await _notify(
+                    self._make_error_forecast(
+                        key,
+                        predictor,
+                        req,
+                        status=PredictionStatus.FAILED,
+                        reason=f"Inference timeout after {timeout:.1f}s",
+                        queue_delay_ms=(time.perf_counter() - enqueued_t) * 1000.0,
+                    )
                 )
             except Exception as exc:
                 logger.error("Model '%s' inference failed: %s", key, exc, exc_info=True)
-                return self._make_error_forecast(
-                    key,
-                    predictor,
-                    req,
-                    status=PredictionStatus.FAILED,
-                    reason=str(exc),
-                    queue_delay_ms=(time.perf_counter() - enqueued_t) * 1000.0,
+                return await _notify(
+                    self._make_error_forecast(
+                        key,
+                        predictor,
+                        req,
+                        status=PredictionStatus.FAILED,
+                        reason=str(exc),
+                        queue_delay_ms=(time.perf_counter() - enqueued_t) * 1000.0,
+                    )
                 )
 
             if not allow_expired and forecast.is_expired():
@@ -190,7 +212,7 @@ class ForecastManager:
             elif allow_expired and forecast.status == PredictionStatus.STALE:
                 forecast.status = PredictionStatus.OK
                 forecast.error_message = None
-            return forecast
+            return await _notify(forecast)
 
     async def predict_all(
         self,
@@ -200,6 +222,7 @@ class ForecastManager:
         timeout_seconds: Optional[float] = None,
         skip_if_busy: bool = True,
         allow_expired: bool = False,
+        on_result: Optional[Callable[[str, StandardForecast], Any]] = None,
     ) -> Dict[str, StandardForecast]:
         keys = [k.lower() for k in (model_keys or self.predictors.keys()) if k.lower() in self.predictors]
         if not keys:
@@ -214,6 +237,7 @@ class ForecastManager:
                         timeout_seconds=timeout_seconds,
                         skip_if_busy=skip_if_busy,
                         allow_expired=allow_expired,
+                        on_result=on_result,
                     )
                     for k in keys
                 )
@@ -228,6 +252,7 @@ class ForecastManager:
                 timeout_seconds=timeout_seconds,
                 skip_if_busy=skip_if_busy,
                 allow_expired=allow_expired,
+                on_result=on_result,
             )
         return out
 

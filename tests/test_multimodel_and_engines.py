@@ -565,18 +565,46 @@ def test_dashboard_rendering_and_execution_mode_policies(tmp_path: Path):
     )
     state.combined_decision = CombinedDecisionEngine().decide(state.kronos_forecast, state.chronos_forecast)
 
-    console = Console(record=True, width=130)
+    state.engine_demo_exec = {
+        "KRONOS": False,
+        "CHRONOS": False,
+        "XGBOOST": False,
+        "LIGHTGBM": False,
+        "CATBOOST": False,
+        "COMBINED": True,
+        "HIGH_VOTE": True,
+    }
+    state.pred_summaries = {
+        "KRONOS": {"correct_predictions": 2, "incorrect_predictions": 0, "directional_accuracy_pct": 100.0, "evaluated_predictions": 2},
+        "CHRONOS": {"correct_predictions": 1, "incorrect_predictions": 1, "directional_accuracy_pct": 50.0, "evaluated_predictions": 2},
+        "XGBOOST": {"correct_predictions": 2, "incorrect_predictions": 0, "directional_accuracy_pct": 100.0, "evaluated_predictions": 2},
+        "LIGHTGBM": {"correct_predictions": 1, "incorrect_predictions": 1, "directional_accuracy_pct": 50.0, "evaluated_predictions": 2},
+        "CATBOOST": {"correct_predictions": 2, "incorrect_predictions": 0, "directional_accuracy_pct": 100.0, "evaluated_predictions": 2},
+        "COMBINED": {"correct_predictions": 1, "incorrect_predictions": 0, "directional_accuracy_pct": 100.0, "evaluated_predictions": 1, "coverage_pct": 50.0},
+        "HIGH_VOTE": {"correct_predictions": 2, "incorrect_predictions": 0, "directional_accuracy_pct": 100.0, "evaluated_predictions": 2, "coverage_pct": 100.0},
+    }
+    state.trade_summaries = {
+        **{eng: {"purchased_contracts": 0, "wins": 0, "losses": 0, "realized_pnl": 0.0, "demo_win_rate_pct": 0.0, "open_exposure": 0.0} for eng in ("KRONOS", "CHRONOS", "XGBOOST", "LIGHTGBM", "CATBOOST")},
+        "COMBINED": {"purchased_contracts": 1, "wins": 1, "losses": 0, "realized_pnl": 0.89, "demo_win_rate_pct": 100.0, "open_exposure": 0.0},
+        "HIGH_VOTE": {"purchased_contracts": 2, "wins": 2, "losses": 0, "realized_pnl": 1.78, "demo_win_rate_pct": 100.0, "open_exposure": 0.0},
+    }
+
+    console = Console(record=True, width=135)
     console.print(render_multi_model_dashboard(state))
     rendered = console.export_text()
     lines = rendered.splitlines()
-    assert len(lines) <= 24
-    assert "PANEL 1" in rendered
-    assert "PANEL 2" in rendered
-    assert "PANEL 3" in rendered
-    assert "ENGINE PERFORMANCE" in rendered
-    # Ensure all 3 panels render side-by-side on the same header row without wrapping vertically
-    panel_title_lines = [ln for ln in lines if "PANEL 1" in ln and "PANEL 2" in ln and "PANEL 3" in ln]
-    assert len(panel_title_lines) == 1
+    assert len(lines) <= 32
+    for title in ("PANEL 1", "PANEL 2", "PANEL 3", "PANEL 4", "PANEL 5", "PANEL 6", "ENGINE PERFORMANCE"):
+        assert title in rendered
+    for eng_name in ("Kronos", "Chronos", "XGBoost", "LightGBM", "CatBoost", "Combined", "HighVote"):
+        assert eng_name in rendered
+    assert "Sig W/L" in rendered
+    assert "2/0" in rendered
+    assert "1/1" in rendered
+    assert "OFF" in rendered
+    # Ensure top row renders panels 1,2,3 together and bottom row renders panels 4,5,6 together
+    assert len([ln for ln in lines if "PANEL 1" in ln and "PANEL 2" in ln and "PANEL 3" in ln]) == 1
+    assert len([ln for ln in lines if "PANEL 4" in ln and "PANEL 5" in ln and "PANEL 6" in ln]) == 1
 
 
 def test_multimodel_walk_forward_backtest_with_stubs(tmp_path: Path):
