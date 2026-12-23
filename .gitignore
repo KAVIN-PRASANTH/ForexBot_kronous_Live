@@ -17,11 +17,11 @@ build/
 *.key
 
 # Cloned Upstream Repositories & Downloaded Weights
-repositories/
-Kronos/
-models/kronos/
-models/chronos/
-models/hf_cache/
+/repositories/
+/Kronos/
+/models/kronos/
+/models/chronos/
+/models/hf_cache/
 *.safetensors
 *.bin
 *.pt
