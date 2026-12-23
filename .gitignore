@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 *$py.class
 .venv/
+.venv_probe/
 venv/
 .pytest_cache/
 *.egg-info/
@@ -15,9 +16,11 @@ build/
 *.pem
 *.key
 
-# Cloned Upstream Repo & Downloaded Weights
+# Cloned Upstream Repositories & Downloaded Weights
+repositories/
 Kronos/
 models/kronos/
+models/chronos/
 models/hf_cache/
 *.safetensors
 *.bin
@@ -25,6 +28,7 @@ models/hf_cache/
 
 # Local Data & Logs
 data/historical/
+data/live/
 data/predictions/
 data/evaluation/
 data/trades/
@@ -35,4 +39,3 @@ logs/
 Thumbs.db
 .vscode/
 .idea/
-

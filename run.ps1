@@ -1,4 +1,4 @@
-# Kronos AI Binary Trading Research System - Windows Execution Script
+# BinaryBot Multi-Model AI Forecasting & Deriv Demo Trading - Execution Script
 [CmdletBinding()]
 param(
     [Parameter(ValueFromRemainingArguments = $true)]
@@ -25,9 +25,9 @@ $env:HF_HOME = Join-Path $ProjectRoot "models\hf_cache"
 $env:HF_HUB_CACHE = Join-Path $ProjectRoot "models\hf_cache"
 $env:HF_HUB_DISABLE_SYMLINKS_WARNING = "1"
 
-Write-Host "=== KRONOS AI - DERIV MARKET FORECASTING STARTUP ===" -ForegroundColor Cyan
+Write-Host "=== BINARYBOT MULTI-MODEL AI ENGINE STARTUP ===" -ForegroundColor Cyan
 
-# Validate configuration before starting
+# Validate configuration before launch
 & $VenvPython -c @"
 import json
 from config.settings import get_settings
@@ -44,4 +44,3 @@ if (-not $ForwardArgs -or $ForwardArgs.Count -eq 0) {
     & $VenvPython (Join-Path $ProjectRoot "main.py") @ForwardArgs
 }
 exit $LASTEXITCODE
-

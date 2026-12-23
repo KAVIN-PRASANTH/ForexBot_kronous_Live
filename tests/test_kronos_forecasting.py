@@ -32,7 +32,7 @@ def test_kronos_singleton_loading_and_official_sample_inference(isolated_setting
     assert loaded1 is loaded2
     assert loaded1.load_time_seconds >= 0.0
 
-    sample_csv = Path(__file__).resolve().parents[1] / "Kronos" / "tests" / "data" / "regression_input.csv"
+    sample_csv = Path(__file__).resolve().parents[1] / "repositories" / "Kronos" / "tests" / "data" / "regression_input.csv"
     df = pd.read_csv(sample_csv)
     df["timestamp"] = pd.to_datetime(df["timestamps"], utc=True)
 

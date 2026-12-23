@@ -1,18 +1,19 @@
-"""Non-blocking Kronos prediction service running on a dedicated single-flight executor."""
+"""Backward-compatible single-model Kronos forecast facade wrapping KronosPredictorAdapter."""
 from __future__ import annotations
 
 import asyncio
-import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
-import torch
 
 from config.settings import Settings, get_settings
-from src.forecasting.kronos_loader import LoadedKronos
+from src.forecasting.kronos.loader import LoadedKronos
+from src.forecasting.kronos.predictor import KronosPredictorAdapter
+from src.forecasting.schemas import ForecastRequest
+from src.market_data.dispatcher import MarketSnapshot
 from src.utils.logger import get_logger
 
 logger = get_logger("forecasting.predictor")
@@ -49,11 +50,12 @@ class ForecastResult:
 
 
 class KronosForecastService:
-    """Runs Kronos inference off the asyncio loop and prevents overlapping inference requests."""
+    """Backward-compatible wrapper around KronosPredictorAdapter."""
 
     def __init__(self, loaded_kronos: LoadedKronos, settings: Optional[Settings] = None):
         self.loaded = loaded_kronos
         self.settings = settings or get_settings()
+        self._adapter = KronosPredictorAdapter(settings=self.settings, loaded=loaded_kronos)
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kronos-infer")
         self._infer_lock = asyncio.Lock()
 
@@ -73,101 +75,49 @@ class KronosForecastService:
         context_length: Optional[int] = None,
         prediction_length: Optional[int] = None,
         sample_count: Optional[int] = None,
-        temperature: Optional[float] = None,
-        top_p: Optional[float] = None,
-        top_k: Optional[int] = None,
+        **_kwargs: Any,
     ) -> ForecastResult:
-        """Synchronously generate a Kronos forecast from historical OHLC candles."""
-        if candles_df is None or candles_df.empty:
-            raise ValueError("Cannot generate Kronos prediction from an empty candle DataFrame.")
-
-        req_ctx = int(context_length or self.settings.historical_candle_count)
-        effective_ctx = min(req_ctx, self.loaded.max_context, len(candles_df))
-        if effective_ctx < 8:
-            raise ValueError(f"Need at least 8 completed candles for inference, got {len(candles_df)}.")
-
         pred_len = int(prediction_length or self.settings.prediction_length)
-        samples = int(sample_count or self.settings.sample_count)
-        temp = float(temperature if temperature is not None else self.settings.sampling_temperature)
-        p_val = float(top_p if top_p is not None else self.settings.sampling_top_p)
-        k_val = int(top_k if top_k is not None else self.settings.sampling_top_k)
-
-        window = candles_df.iloc[-effective_ctx:].copy().reset_index(drop=True)
-        window["timestamp"] = pd.to_datetime(window["timestamp"], utc=True)
-
-        # Preserve only genuine columns; let Kronos handle missing volume/amount natively
-        input_cols = ["open", "high", "low", "close"]
-        if "volume" in window.columns and window["volume"].notna().all():
-            input_cols.append("volume")
-            if "amount" in window.columns and window["amount"].notna().all():
-                input_cols.append("amount")
-
-        x_df = window[input_cols].copy()
-        x_timestamp = pd.Series(window["timestamp"].dt.tz_convert("UTC"))
-        last_input_ts = window["timestamp"].iloc[-1].to_pydatetime()
-        reference_close = float(window["close"].iloc[-1])
-
-        future_timestamps = [
-            last_input_ts + timedelta(seconds=interval_seconds * step)
-            for step in range(1, pred_len + 1)
-        ]
-        y_timestamp = pd.Series(pd.to_datetime(future_timestamps, utc=True))
-
-        t0 = time.perf_counter()
-        with torch.no_grad():
-            pred_df = self.loaded.predictor.predict(  # type: ignore[attr-defined]
-                df=x_df,
-                x_timestamp=x_timestamp,
-                y_timestamp=y_timestamp,
-                pred_len=pred_len,
-                T=temp,
-                top_k=k_val,
-                top_p=p_val,
-                sample_count=samples,
-                verbose=False,
-            )
-        latency_ms = (time.perf_counter() - t0) * 1000.0
-
-        horizon_rows: List[Dict[str, Any]] = []
-        for idx, (ts_val, row) in enumerate(pred_df.iterrows(), start=1):
-            ts_dt = pd.Timestamp(ts_val).to_pydatetime()
-            horizon_rows.append(
-                {
-                    "step": idx,
-                    "timestamp": ts_dt.isoformat(),
-                    "open": float(row["open"]),
-                    "high": float(row["high"]),
-                    "low": float(row["low"]),
-                    "close": float(row["close"]),
-                }
-            )
-
-        target_row = pred_df.iloc[-1]
-        pred_open = float(target_row["open"])
-        pred_high = float(target_row["high"])
-        pred_low = float(target_row["low"])
-        pred_close = float(target_row["close"])
-        target_ts = future_timestamps[-1]
-        expiry_ts = target_ts + timedelta(seconds=interval_seconds)
-
+        snap = MarketSnapshot.from_candles_df(
+            candles_df,
+            symbol=symbol,
+            interval_seconds=interval_seconds,
+            prediction_length=pred_len,
+        )
+        req = ForecastRequest(
+            opportunity_id=snap.opportunity_id,
+            symbol=symbol,
+            timeframe=snap.timeframe,
+            interval_seconds=interval_seconds,
+            candles_df=snap.candles_df,
+            cutoff_candle_open_ts=snap.cutoff_candle_open_ts,
+            cutoff_candle_close_ts=snap.cutoff_candle_close_ts,
+            target_candle_open_ts=snap.target_candle_open_ts,
+            target_expiry_ts=snap.target_expiry_ts,
+            reference_price=snap.reference_price,
+            context_length=int(context_length or self.settings.effective_kronos_context),
+            prediction_length=pred_len,
+        )
+        std = self._adapter.predict(req, sample_count=sample_count)
         return ForecastResult(
             symbol=symbol,
             interval_seconds=interval_seconds,
-            model_name=self.loaded.model_short_name,
-            device=self.loaded.device,
-            context_length=effective_ctx,
-            prediction_length=pred_len,
-            sample_count=samples,
-            input_data_timestamp=last_input_ts,
-            prediction_timestamp=target_ts,
-            expiry_timestamp=expiry_ts,
-            reference_close=reference_close,
-            predicted_open=pred_open,
-            predicted_high=max(pred_high, pred_open, pred_close),
-            predicted_low=min(pred_low, pred_open, pred_close),
-            predicted_close=pred_close,
-            inference_latency_ms=round(latency_ms, 2),
-            horizon_rows=horizon_rows,
+            model_name=std.model_name,
+            device=std.device,
+            context_length=std.context_length,
+            prediction_length=std.prediction_length,
+            sample_count=int(sample_count or self.settings.sample_count),
+            input_data_timestamp=std.historical_cutoff_open_ts,
+            prediction_timestamp=std.target_candle_open_ts,
+            expiry_timestamp=std.target_expiry_ts,
+            reference_close=std.reference_price,
+            predicted_open=float(std.predicted_open or std.predicted_price or 0.0),
+            predicted_high=float(std.predicted_high or std.predicted_price or 0.0),
+            predicted_low=float(std.predicted_low or std.predicted_price or 0.0),
+            predicted_close=float(std.predicted_close or std.predicted_price or 0.0),
+            inference_latency_ms=std.inference_latency_ms,
+            created_at_utc=std.prediction_created_ts,
+            horizon_rows=std.horizon_rows,
         )
 
     async def predict_async(
@@ -179,11 +129,9 @@ class KronosForecastService:
         skip_if_busy: bool = True,
         **kwargs: Any,
     ) -> Optional[ForecastResult]:
-        """Run Kronos prediction in background executor without overlapping requests."""
         if skip_if_busy and self._infer_lock.locked():
-            logger.warning("Skipping overlapping Kronos inference request for %s (previous inference running).", symbol)
+            logger.warning("Skipping overlapping Kronos inference request for %s.", symbol)
             return None
-
         async with self._infer_lock:
             loop = asyncio.get_running_loop()
             return await loop.run_in_executor(
@@ -195,4 +143,3 @@ class KronosForecastService:
                     **kwargs,
                 ),
             )
-

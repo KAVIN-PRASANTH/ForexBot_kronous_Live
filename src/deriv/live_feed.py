@@ -63,7 +63,7 @@ class DerivLiveFeed:
     @property
     def live_csv_path(self) -> Path:
         safe_sym = self.symbol.replace("/", "_")
-        return self.settings.historical_data_dir / f"{safe_sym}_{self.interval_seconds}s_live.csv"
+        return self.settings.live_data_dir / f"{safe_sym}_{self.interval_seconds}s_live.csv"
 
     async def initialize(self) -> RollingCandleBuffer:
         """Connect to Deriv, resolve symbol, fetch completed historical candles, and seed buffer."""

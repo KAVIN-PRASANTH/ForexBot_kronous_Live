@@ -1,102 +1,92 @@
-# Kronos AI Binary Trading Research System
+# BinaryBot — Multi-Model AI Forecasting & Deriv Demo Trading Engine
 
-Local financial market forecasting and zero-leakage directional evaluation system integrating the official **Kronos** K-line foundation model (`https://github.com/shiyu-coder/Kronos`) with the **Deriv v1 Options WebSocket** market data API (`wss://api.derivws.com/trading/v1/options/ws/public`).
+Multi-model live market forecasting, zero-leakage evaluation, and **verified demo-only** Deriv contract execution system built in `E:\BinaryBot_AIBOT`.
 
-> **Research & Paper Evaluation Only**: `TRADING_ENABLED=false` and `REAL_TRADING_ENABLED=false`. Real-money execution, deposits, and withdrawals are strictly prohibited, and raw model forecasts are not presented as verified win probabilities.
+It runs **three independently monitored engines** sharing one Deriv market data connection and verified demo account:
+1. **Engine 1 — Kronos** (`repositories/Kronos`, `NeoQuasar/Kronos-base`)
+2. **Engine 2 — Amazon Chronos** (`repositories/Chronos`, `amazon/chronos-3-mini`)
+3. **Engine 3 — Combined Decision Engine** (`strict_agreement` on matched market opportunities)
 
----
-
-## Key Features
-- **Official Kronos Pretrained Models** stored persistently under `E:\BinaryBot_AIBOT\models\kronos`:
-  - `NeoQuasar/Kronos-base` (`NeoQuasar/Kronos-Tokenizer-base`, context up to 512)
-  - `NeoQuasar/Kronos-small` (`NeoQuasar/Kronos-Tokenizer-base`, context up to 512)
-  - `NeoQuasar/Kronos-mini` (`NeoQuasar/Kronos-Tokenizer-2k`, context up to 2048)
-  - Loaded once at startup with automatic CPU / NVIDIA CUDA detection (`MODEL_DEVICE=auto`) and non-blocking single-flight execution.
-- **Asynchronous Deriv Market Data Client** (`src/deriv/`):
-  - Multiplexed `req_id` request-response handling over persistent WebSocket.
-  - Dynamic symbol discovery (`active_symbols`) supporting Forex and Synthetic Indices.
-  - Historical completed candle & tick retrieval without fabricating market volume.
-  - Heartbeat keepalive (`ping`), exponential backoff reconnection, subscription restoration, post-reconnect gap backfill, and graceful shutdown.
-- **Live Tick-to-Candle Aggregation** (`src/market_data/`):
-  - Configurable UTC candle intervals (`60s`, `300s`, and experimental `30s` tick-based aggregation).
-  - Deduplication, chronological sorting, missing-interval detection, late-tick filtering, and incomplete-bar exclusion from standard closed-candle inference.
-- **Decoupled Direction & Walk-Forward Evaluation** (`src/forecasting/`, `src/evaluation/`):
-  - Separate `DirectionClassifier` (`UP`, `DOWN`, `NEUTRAL`) comparing predicted close against observed reference close.
-  - Persistent CSV/JSONL storage under `data/historical/`, `data/predictions/`, `data/evaluation/`, and `logs/`.
-  - Strictly causal walk-forward backtesting with precision, recall, confusion matrix, inference latency, binary payout simulation, and momentum + random baselines.
+> **Safety Policy**: `REAL_TRADING_ENABLED=false` and `TRADING_ENABLED=false`. Real-money execution, deposits, and withdrawals are strictly prohibited. All demo purchases require positive verification of `account_type == "demo"` from Deriv.
 
 ---
 
-## Project Structure
+## Architecture
 
 ```text
 E:\BinaryBot_AIBOT\
-├── Kronos\                 # Official Kronos repo (cloned by setup.ps1)
-├── models\                 # Local persistent Hugging Face cache & model weights
+├── repositories\
+│   ├── Kronos\             # Official Kronos repo
+│   └── Chronos\            # Official Amazon Chronos repo
+├── models\
+│   ├── kronos\             # Locally cached Kronos weights
+│   └── chronos\            # Locally cached Chronos weights
 ├── config\
-│   └── settings.py         # Environment & model configuration
+│   ├── settings.py         # Unified dynamic configuration
+│   ├── model_config.py     # Model descriptors (Kronos, Chronos, extensible)
+│   └── execution_config.py # Per-engine & global exposure policies
 ├── src\
-│   ├── deriv\              # WebSocket client, historical fetcher, live feed
-│   ├── market_data\        # Validator, candle builder, rolling buffer
-│   ├── forecasting\        # Kronos loader, async predictor, direction classifier
-│   ├── evaluation\         # Walk-forward backtest, metrics, persistent tracker
-│   └── utils\              # Redacting logger & CSV/JSONL storage
+│   ├── deriv\              # Shared WS, auth, historical, live feed, proposals, execution, settlement
+│   ├── market_data\        # Validator, tick-to-candle builder, rolling buffer, snapshot dispatcher
+│   ├── forecasting\        # BasePredictor, schemas, registry, manager, kronos/, chronos/
+│   ├── engines\            # KronosEngine, ChronosEngine, CombinedEngine
+│   ├── ensemble\           # Agreement validation, voting, combined decisions
+│   ├── execution\          # Safety gate, independent ledgers, serialized order router, manager
+│   ├── evaluation\         # Prediction evaluator, trade evaluator, comparison, walk-forward backtest
+│   ├── dashboard\          # Rich 3-panel terminal dashboard + comparison summary
+│   ├── storage\            # Crash-safe JSONL/CSV stores & legacy migration
+│   └── utils\              # Redacting logger & compatibility helpers
 ├── data\
 │   ├── historical\
-│   ├── predictions\
+│   ├── live\
+│   ├── predictions\{kronos,chronos,combined}\
+│   ├── trades\{kronos,chronos,combined}\
 │   └── evaluation\
-├── logs\
-├── tests\
-├── .env
-├── .env.example
-├── .gitignore
-├── requirements.txt
-├── main.py
-├── setup.ps1
-├── run.ps1
-└── README.md
+└── tests\
 ```
 
 ---
 
 ## Quick Start (Windows PowerShell)
 
-### 1. Automated Setup & Run
+### 1. Setup Environment & Models
 ```powershell
 cd E:\BinaryBot_AIBOT
 .\setup.ps1
+```
+
+### 2. Start the Live 3-Engine Dashboard & Demo Trading
+```powershell
+cd E:\BinaryBot_AIBOT
 .\run.ps1
 ```
 
-### 2. Direct Python Commands
+### 3. Execution Modes & Useful Commands
 ```powershell
-cd E:\BinaryBot_AIBOT
+# All 3 engines (Kronos, Chronos, Combined) with demo trading
+.\run.ps1 live --symbol R_100 --interval 60 --mode all
 
-# Validate configuration, model loading, sample dataset inference, and Deriv connectivity
-.\.venv\Scripts\python.exe main.py check
+# Individual or Combined-only execution modes
+.\run.ps1 live --symbol R_100 --interval 60 --mode kronos
+.\run.ps1 live --symbol R_100 --interval 60 --mode chronos
+.\run.ps1 live --symbol R_100 --interval 60 --mode combined
 
-# Discover live Deriv symbols (Forex & Synthetic Indices)
-.\.venv\Scripts\python.exe main.py symbols --open-only
+# Forecasting & accuracy evaluation only (no demo contract purchases)
+.\run.ps1 live --symbol R_100 --interval 60 --forecast-only
 
-# Start live terminal dashboard and forecasting loop (paper evaluation)
-.\.venv\Scripts\python.exe main.py live --symbol R_100 --interval 60
+# System & model health check (Kronos + Chronos + Deriv demo check)
+.\run.ps1 check
 
-# Check Deriv demo account balance and dry-run proposal
-.\.venv\Scripts\python.exe main.py demo-check --symbol R_100 --stake 1.0 --duration 60
+# Multi-model walk-forward historical backtest
+.\run.ps1 backtest --symbol R_100 --interval 60 --total-candles 500 --context 400 --step 10
 
-# Place a single Kronos-driven DEMO trade on Deriv (account_type='demo' strictly enforced)
-.\.venv\Scripts\python.exe main.py demo-trade --symbol R_100 --auto --stake 1.0 --duration 60 --wait-settle
+# Reset all saved predictions, trades, evaluations, and cached candle CSVs for a fresh start
+.\run.ps1 reset-data
 
-# Run live loop with automatic risk-checked DEMO execution on closed candles
-.\.venv\Scripts\python.exe main.py live --symbol R_100 --interval 60 --demo-trade --stake 1.0 --duration 60
-
-# Run strict walk-forward evaluation with baselines
-.\.venv\Scripts\python.exe main.py backtest --symbol R_100 --interval 60 --total-candles 500 --context 400 --step 10
-```
-
-### 3. Run Tests
-```powershell
-cd E:\BinaryBot_AIBOT
+# Run full test suite
 .\.venv\Scripts\pytest.exe tests -v
 ```
 
+### Default Live Execution Policy
+- **Predictions**: Generated only when each closed candle finishes (waiting for the active forming candle on startup rather than predicting mid-candle).
+- **Demo Trades**: `KRONOS_DEMO_EXECUTION_ENABLED=false` and `CHRONOS_DEMO_EXECUTION_ENABLED=false` keep both individual models in prediction/accuracy evaluation mode, while `COMBINED_DEMO_EXECUTION_ENABLED=true` routes actual Deriv demo contracts **only** for the **Combined** agreement engine.

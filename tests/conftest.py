@@ -44,11 +44,15 @@ def isolated_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settin
     monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("LOGS_DIR", str(tmp_path / "logs"))
     get_settings.cache_clear()
+    root_dir = Path(__file__).resolve().parents[1]
     settings = Settings(
+        _env_file=None,
         data_dir=tmp_path / "data",
         logs_dir=tmp_path / "logs",
-        models_dir=Path(__file__).resolve().parents[1] / "models",
-        kronos_repo_dir=Path(__file__).resolve().parents[1] / "Kronos",
+        models_dir=root_dir / "models",
+        repositories_dir=root_dir / "repositories",
+        kronos_repo_dir=root_dir / "repositories" / "Kronos",
+        chronos_repo_dir=root_dir / "repositories" / "Chronos",
         deriv_app_id="",
         deriv_auth_token=None,
         deriv_api_token=None,

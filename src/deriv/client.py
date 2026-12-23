@@ -341,42 +341,50 @@ class DerivWebSocketClient:
                 logger.error("Failed to restore tick subscription for %s: %s", symbol, redact_sensitive(str(exc)))
 
     async def request(self, payload: Dict[str, Any], timeout: Optional[float] = None) -> Dict[str, Any]:
-        """Send a correlated JSON request and return the validated Deriv response."""
-        if not self.is_connected:
-            await self.connect()
+        """Send a correlated JSON request with rate-limit retry and return validated response."""
+        for attempt in range(3):
+            if not self.is_connected:
+                await self.connect()
 
-        if self._ws is None:
-            raise ConnectionError("Deriv WebSocket is not connected.")
+            if self._ws is None:
+                raise ConnectionError("Deriv WebSocket is not connected.")
 
-        req_id = next(self._req_seq)
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[Dict[str, Any]] = loop.create_future()
-        self._pending[req_id] = fut
+            req_id = next(self._req_seq)
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[Dict[str, Any]] = loop.create_future()
+            self._pending[req_id] = fut
 
-        wire = {**payload, "req_id": req_id}
-        try:
-            async with self._send_lock:
-                if self._ws is None:
-                    raise ConnectionError("Deriv WebSocket disconnected before send.")
-                await self._ws.send(json.dumps(wire))
+            wire = {**payload, "req_id": req_id}
+            try:
+                async with self._send_lock:
+                    if self._ws is None:
+                        raise ConnectionError("Deriv WebSocket disconnected before send.")
+                    await self._ws.send(json.dumps(wire))
 
-            msg = await asyncio.wait_for(fut, timeout=timeout or self.settings.ws_request_timeout_seconds)
-        except Exception:
-            self._pending.pop(req_id, None)
-            raise
+                msg = await asyncio.wait_for(fut, timeout=timeout or self.settings.ws_request_timeout_seconds)
+            except Exception:
+                self._pending.pop(req_id, None)
+                raise
 
-        if not isinstance(msg, dict):
-            raise DerivAPIError("Deriv returned a non-object response.", code="InvalidResponse")
-        if "error" in msg and msg["error"] is not None:
-            err = msg["error"]
-            if isinstance(err, dict):
-                raise DerivAPIError(
-                    str(err.get("message") or "Deriv API error"),
-                    code=str(err.get("code") or "DerivError"),
-                    details=err.get("details") if isinstance(err.get("details"), dict) else {},
-                )
-            raise DerivAPIError(str(err))
-        return msg
+            if not isinstance(msg, dict):
+                raise DerivAPIError("Deriv returned a non-object response.", code="InvalidResponse")
+            if "error" in msg and msg["error"] is not None:
+                err = msg["error"]
+                if isinstance(err, dict):
+                    code = str(err.get("code") or "DerivError")
+                    if attempt < 2 and code in ("RateLimit", "TooManyRequests"):
+                        backoff = 0.5 * (2 ** attempt)
+                        logger.warning("Deriv rate limit hit (%s); retrying in %.2fs", code, backoff)
+                        await asyncio.sleep(backoff)
+                        continue
+                    raise DerivAPIError(
+                        str(err.get("message") or "Deriv API error"),
+                        code=code,
+                        details=err.get("details") if isinstance(err.get("details"), dict) else {},
+                    )
+                raise DerivAPIError(str(err))
+            return msg
+        raise DerivAPIError("Deriv request exhausted rate-limit retries.", code="RateLimit")
 
     async def discover_symbols(
         self,

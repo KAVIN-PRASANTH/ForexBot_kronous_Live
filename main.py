@@ -1,4 +1,4 @@
-"""Kronos AI Binary Trading Research System — Main CLI & Live Terminal Dashboard."""
+"""BinaryBot Multi-Model AI Forecasting & Deriv Demo Trading System — Main CLI & Dashboard."""
 from __future__ import annotations
 
 import argparse
@@ -7,6 +7,7 @@ import contextlib
 import json
 import signal
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -14,177 +15,164 @@ from typing import Any, Dict, Optional
 import pandas as pd
 from rich.console import Console
 from rich.live import Live
-from rich.panel import Panel
-from rich.table import Table
 
+from config.execution_config import EngineExecutionPolicy, GlobalExecutionPolicy
 from config.settings import Settings, get_settings
+from src.dashboard.terminal_ui import MultiModelDashboardState, render_multi_model_dashboard
 from src.deriv.client import DerivWebSocketClient
 from src.deriv.historical import DerivHistoricalFetcher
 from src.deriv.live_feed import DerivLiveFeed
-from src.evaluation.backtest import WalkForwardBacktester
-from src.evaluation.metrics import EvaluationTracker
+from src.engines.chronos_engine import ChronosEngine
+from src.engines.combined_engine import CombinedEngine
+from src.engines.kronos_engine import KronosEngine
+from src.evaluation.backtest import MultiModelWalkForwardBacktester
+from src.evaluation.comparison import build_engine_comparison
 from src.execution.deriv_demo import DerivDemoExecutor
-from src.forecasting.direction import DirectionClassifier, DirectionSignal
-from src.forecasting.kronos_loader import load_kronos_once
-from src.forecasting.predictor import ForecastResult, KronosForecastService
+from src.execution.manager import ExecutionManager
+from src.forecasting.manager import ForecastManager
+from src.forecasting.registry import PredictorRegistry
 from src.market_data.candle_builder import Candle
+from src.market_data.dispatcher import MarketDataDispatcher, MarketSnapshot
 from src.market_data.rolling_buffer import RollingCandleBuffer
-from src.utils.logger import configure_logging, get_logger, redact_sensitive
+from src.storage.migration import migrate_legacy_kronos_data, reset_saved_data
+from src.utils.logger import configure_logging, get_logger
 
 logger = get_logger("main")
 
 
-def _format_timeframe(seconds: int) -> str:
-    if seconds % 60 == 0:
-        mins = seconds // 60
-        return f"{mins} minute" if mins == 1 else f"{mins} minutes"
-    return f"{seconds} seconds"
+def _apply_mode_policy(
+    base_policy: GlobalExecutionPolicy,
+    mode: str,
+    *,
+    forecast_only: bool = False,
+    stake_override: Optional[float] = None,
+    duration_override: Optional[int] = None,
+) -> GlobalExecutionPolicy:
+    mode_norm = (mode or "all").strip().lower()
+    updated_engines: Dict[str, EngineExecutionPolicy] = {}
 
+    for eng_id, ep in base_policy.engines.items():
+        enabled = ep.enabled
+        demo_exec = ep.demo_execution_enabled and not forecast_only
+        if mode_norm == "kronos":
+            enabled = eng_id == "KRONOS"
+            demo_exec = demo_exec and eng_id == "KRONOS"
+        elif mode_norm == "chronos":
+            enabled = eng_id == "CHRONOS"
+            demo_exec = demo_exec and eng_id == "CHRONOS"
+        elif mode_norm == "combined":
+            # Both predictors remain enabled for forecasting/stats; only COMBINED executes demo orders
+            enabled = True
+            demo_exec = demo_exec and eng_id == "COMBINED"
 
-class DashboardState:
-    def __init__(self, settings: Settings):
-        self.connection: str = "CONNECTING"
-        self.mode: str = "MARKET DATA / PAPER EVALUATION"
-        self.model: str = settings.model_short_name
-        self.device: str = settings.model_device.upper()
-        self.model_load_s: Optional[float] = None
-        self.symbol: str = settings.deriv_symbol or "(discovering)"
-        self.interval_seconds: int = settings.candle_interval_seconds
-        self.historical_candles: int = 0
-        self.latest_price: Optional[float] = None
-        self.latest_tick_ts: Optional[datetime] = None
-        self.last_forecast: Optional[ForecastResult] = None
-        self.last_direction: Optional[DirectionSignal] = None
-        self.eval_summary: Dict[str, Any] = {
-            "evaluated_directional": 0,
-            "correct_predictions": 0,
-            "incorrect_predictions": 0,
-            "directional_accuracy_pct": 0.0,
-        }
-        self.ticks_received: int = 0
-        self.last_note: str = "Starting..."
-        self.demo_enabled: bool = False
-        self.demo_stats: Dict[str, Any] = {}
-        self.last_demo_trade: Optional[Dict[str, Any]] = None
-
-
-def build_dashboard_renderable(state: DashboardState) -> Panel:
-    table = Table.grid(padding=(0, 2))
-    table.add_column(style="bold cyan", justify="left")
-    table.add_column(justify="left")
-
-    conn_color = "green" if state.connection == "CONNECTED" else ("yellow" if state.connection == "RECONNECTING" else "red")
-    table.add_row("Connection:", f"[{conn_color}]{state.connection}[/{conn_color}]")
-    table.add_row("Mode:", state.mode)
-    load_suffix = f" (loaded in {state.model_load_s:.2f}s)" if state.model_load_s is not None else ""
-    table.add_row("Model:", f"{state.model}{load_suffix}")
-    table.add_row("Device:", state.device)
-    table.add_row("Symbol:", state.symbol)
-    table.add_row("Timeframe:", _format_timeframe(state.interval_seconds))
-    table.add_row("Historical candles:", str(state.historical_candles))
-    table.add_row("", "")
-
-    price_str = f"{state.latest_price:.6f}" if state.latest_price is not None else "--"
-    if state.latest_tick_ts is not None:
-        price_str += f"  ({state.latest_tick_ts.strftime('%Y-%m-%d %H:%M:%S UTC')})"
-    table.add_row("Latest market price:", price_str)
-
-    if state.last_forecast is not None and state.last_direction is not None:
-        pred_close_str = f"{state.last_forecast.predicted_close:.6f}"
-        d = state.last_direction.direction
-        d_color = "green" if d == "UP" else ("red" if d == "DOWN" else "yellow")
-        dir_str = f"[{d_color}]{d}[/{d_color}] ({state.last_direction.pct_change * 100:+.4f}%)"
-        lat_str = f"{state.last_forecast.inference_latency_ms:.1f} ms"
-        target_ts = state.last_forecast.prediction_timestamp.strftime("%H:%M:%S UTC")
-    else:
-        pred_close_str = "--"
-        dir_str = "--"
-        lat_str = "-- ms"
-        target_ts = "--"
-
-    table.add_row("Predicted next close:", f"{pred_close_str}  (target {target_ts})")
-    table.add_row("Predicted direction:", dir_str)
-    table.add_row("Inference latency:", lat_str)
-    table.add_row("", "")
-
-    ev = state.eval_summary
-    evaluated = int(ev.get("evaluated_directional", 0))
-    correct = int(ev.get("correct_predictions", 0))
-    incorrect = int(ev.get("incorrect_predictions", 0))
-    acc_str = f"{float(ev.get('directional_accuracy_pct', 0.0)):.2f}%" if evaluated > 0 else "0.00% (no settled samples yet)"
-    table.add_row("Evaluated predictions:", str(evaluated))
-    table.add_row("Correct predictions:", str(correct))
-    table.add_row("Incorrect predictions:", str(incorrect))
-    table.add_row("Directional accuracy:", acc_str)
-    if state.demo_enabled:
-        ds = state.demo_stats or {}
-        acct_id = ds.get("account_id") or "--"
-        bal = ds.get("balance")
-        cur = ds.get("currency") or "USD"
-        bal_str = f"{cur} {bal:,.2f}" if isinstance(bal, (int, float)) else "--"
-        table.add_row("", "")
-        table.add_row("Demo account:", f"{acct_id} | Balance: {bal_str}")
-        table.add_row(
-            "Demo trades:",
-            f"Total={ds.get('total_trades', 0)} | Open={ds.get('open_contracts', 0)} | "
-            f"W/L={ds.get('wins', 0)}/{ds.get('losses', 0)} | PnL={float(ds.get('total_pnl', 0.0)):+.2f} {cur}",
+        updated_engines[eng_id] = EngineExecutionPolicy(
+            engine_id=eng_id,
+            enabled=enabled,
+            demo_execution_enabled=demo_exec,
+            stake=float(stake_override if stake_override is not None else ep.stake),
+            duration_seconds=int(duration_override if duration_override is not None else ep.duration_seconds),
+            research_budget=ep.research_budget,
         )
-        if state.last_demo_trade:
-            lt = state.last_demo_trade
-            if lt.get("accepted"):
-                table.add_row(
-                    "Last demo order:",
-                    f"{lt.get('contract_type')} #{lt.get('contract_id')} | stake={lt.get('buy_price')} | "
-                    f"payout={lt.get('payout')} | status={lt.get('status')}",
-                )
-            else:
-                table.add_row("Last demo order:", f"SKIPPED ({', '.join(lt.get('reasons') or [])})")
-    table.add_row("", "")
-    table.add_row("Live ticks / Status:", f"{state.ticks_received} ticks | {state.last_note}")
 
-    return Panel(
-        table,
-        title="[bold white]KRONOS AI — DERIV MARKET FORECASTING[/bold white]",
-        subtitle="[dim]Paper Evaluation Only (TRADING_ENABLED=false) • Ctrl+C to exit[/dim]",
-        border_style="bright_blue",
+    return GlobalExecutionPolicy(
+        account_type=base_policy.account_type,
+        real_trading_enabled=base_policy.real_trading_enabled,
+        max_open_trades_per_engine=base_policy.max_open_trades_per_engine,
+        max_total_open_trades=base_policy.max_total_open_trades,
+        max_total_demo_exposure=base_policy.max_total_demo_exposure,
+        max_daily_trades_per_engine=base_policy.max_daily_trades_per_engine,
+        max_daily_loss_per_engine=base_policy.max_daily_loss_per_engine,
+        max_consecutive_losses=base_policy.max_consecutive_losses,
+        min_payout_rate=base_policy.min_payout_rate,
+        min_predicted_move_pct=base_policy.min_predicted_move_pct,
+        allow_expired_forecasts=base_policy.allow_expired_forecasts,
+        engines=updated_engines,
+    )
+
+
+def _sync_state_from_engines(
+    state: MultiModelDashboardState,
+    exec_mgr: ExecutionManager,
+    kronos_engine: KronosEngine,
+    chronos_engine: ChronosEngine,
+    combined_engine: CombinedEngine,
+) -> None:
+    acct_sum = exec_mgr.shared_account_summary()
+    state.account_verified = bool(acct_sum["verified"])
+    state.account_id = acct_sum["account_id"]
+    state.account_currency = str(acct_sum["currency"] or "USD")
+    state.shared_balance = acct_sum["balance"]
+    state.total_open_exposure = float(acct_sum["aggregate_open_exposure"])
+    if state.account_verified:
+        any_demo = any(
+            ep.demo_execution_enabled and ep.enabled for ep in exec_mgr.policy.engines.values()
+        )
+        state.account_mode = "DEMO EXECUTION (VERIFIED)" if any_demo else "DEMO FORECASTING ONLY"
+    else:
+        state.account_mode = "DEMO UNVERIFIED (PURCHASES BLOCKED)"
+
+    state.pred_summaries = {
+        "KRONOS": kronos_engine.pred_eval.summary(),
+        "CHRONOS": chronos_engine.pred_eval.summary(),
+        "COMBINED": combined_engine.pred_eval.summary(),
+    }
+    state.trade_summaries = {
+        "KRONOS": kronos_engine.trade_eval.summary(),
+        "CHRONOS": chronos_engine.trade_eval.summary(),
+        "COMBINED": combined_engine.trade_eval.summary(),
+    }
+    state.comparison = build_engine_comparison(
+        {
+            "KRONOS": kronos_engine.pred_eval,
+            "CHRONOS": chronos_engine.pred_eval,
+            "COMBINED": combined_engine.pred_eval,
+        },
+        {
+            "KRONOS": kronos_engine.trade_eval,
+            "CHRONOS": chronos_engine.trade_eval,
+            "COMBINED": combined_engine.trade_eval,
+        },
     )
 
 
 async def run_live(args: argparse.Namespace) -> int:
     settings = get_settings()
-    demo_mode = bool(getattr(args, "demo_trade", False) or settings.demo_trading_enabled)
-    if demo_mode:
-        settings.assert_demo_only()
-    else:
-        settings.assert_research_only()
+    settings.assert_research_only()
+    migrate_legacy_kronos_data(settings)
+
+    mode = str(getattr(args, "mode", "all") or "all").lower()
+    forecast_only = bool(getattr(args, "forecast_only", False))
+    force_demo = True if getattr(args, "demo_trade", False) else (False if forecast_only else None)
+    base_policy = settings.execution_policy(force_demo_trade=force_demo)
+    policy = _apply_mode_policy(
+        base_policy,
+        mode,
+        forecast_only=forecast_only,
+        stake_override=getattr(args, "stake", None),
+        duration_override=getattr(args, "duration", None),
+    )
 
     symbol_arg = args.symbol or settings.deriv_symbol
     interval_sec = int(args.interval or settings.candle_interval_seconds)
-    hist_count = int(args.candles or settings.historical_candle_count)
+    hist_count = int(args.candles or max(settings.effective_kronos_context, settings.chronos_context_length))
     pred_len = int(args.pred_len or settings.prediction_length)
-    sample_count = int(args.samples or settings.sample_count)
-    demo_stake = float(getattr(args, "stake", None) or settings.demo_stake)
-    demo_duration = int(getattr(args, "duration", None) or settings.demo_duration_seconds or interval_sec)
     use_tui = not args.no_dashboard and sys.stdout.isatty()
 
     configure_logging(settings.log_level, settings.logs_dir, console=not use_tui)
-    state = DashboardState(settings)
-    state.interval_seconds = interval_sec
-    state.demo_enabled = demo_mode
-    if demo_mode:
-        state.mode = "DEMO ACCOUNT EXECUTION (NO REAL MONEY)"
 
-    loaded = load_kronos_once(settings)
-    state.model = loaded.model_short_name
-    state.device = f"{loaded.device.upper()}" + (f" ({loaded.gpu_name})" if loaded.gpu_name else "")
-    state.model_load_s = loaded.load_time_seconds
+    # Determine which underlying predictors are needed
+    if mode == "kronos":
+        model_keys = ["kronos"]
+    elif mode == "chronos":
+        model_keys = ["chronos"]
+    else:
+        model_keys = settings.enabled_model_list
 
-    forecast_service = KronosForecastService(loaded, settings=settings)
-    classifier = DirectionClassifier(settings.direction_neutral_threshold_pct)
+    registry = PredictorRegistry()
+    predictors = registry.create_enabled(model_keys, settings)
+    forecast_mgr = ForecastManager(settings=settings, predictors=predictors, registry=registry)
     client = DerivWebSocketClient(settings=settings)
-    demo_executor: Optional[DerivDemoExecutor] = (
-        DerivDemoExecutor(settings=settings, public_client=client) if demo_mode else None
-    )
+    exec_mgr = ExecutionManager(settings=settings, policy=policy, public_client=client)
     live_feed = DerivLiveFeed(
         client,
         settings=settings,
@@ -193,29 +181,45 @@ async def run_live(args: argparse.Namespace) -> int:
         historical_count=hist_count,
     )
 
-    stop_requested = asyncio.Event()
-    loop = asyncio.get_running_loop()
-
-    def _signal_handler() -> None:
-        state.last_note = "Shutting down gracefully..."
-        stop_requested.set()
-        live_feed.stop()
-
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        with contextlib.suppress(NotImplementedError):
-            loop.add_signal_handler(sig, _signal_handler)
+    state = MultiModelDashboardState(settings=settings, interval_seconds=interval_sec)
+    state.last_note = "Loading models (Kronos & Chronos)..."
 
     console = Console()
     live_ctx: Optional[Live] = None
-    if use_tui:
-        live_ctx = Live(build_dashboard_renderable(state), console=console, refresh_per_second=4)
-        live_ctx.start()
+    last_ui_refresh_mono = 0.0
+
+    def _refresh_ui(*, force: bool = False) -> None:
+        nonlocal last_ui_refresh_mono
+        if live_ctx is None:
+            return
+        now_m = time.monotonic()
+        if not force and (now_m - last_ui_refresh_mono) < 0.5:
+            return
+        last_ui_refresh_mono = now_m
+        live_ctx.update(render_multi_model_dashboard(state), refresh=True)
 
     try:
-        state.last_note = "Connecting to Deriv & loading historical candles..."
-        if live_ctx:
-            live_ctx.update(build_dashboard_renderable(state))
+        if use_tui:
+            console.print("[cyan]Loading AI models (Kronos & Chronos)...[/cyan]")
+        state.model_health = forecast_mgr.load_all()
 
+        if use_tui:
+            live_ctx = Live(
+                render_multi_model_dashboard(state),
+                console=console,
+                auto_refresh=False,
+                screen=True,
+                vertical_overflow="crop",
+            )
+            live_ctx.start(refresh=True)
+            last_ui_refresh_mono = time.monotonic()
+
+        state.last_note = "Verifying Deriv demo account & reconciling open contracts..."
+        _refresh_ui(force=True)
+        await exec_mgr.startup_initialize(verify_account=True)
+
+        state.last_note = "Connecting to Deriv public WS & fetching historical candles..."
+        _refresh_ui(force=True)
         buffer = await live_feed.initialize()
         state.connection = client.connection_state
         state.symbol = live_feed.symbol
@@ -224,61 +228,91 @@ async def run_live(args: argparse.Namespace) -> int:
         latest_ts = buffer.latest_timestamp()
         state.latest_tick_ts = latest_ts.to_pydatetime() if latest_ts is not None else None
 
-        tracker = EvaluationTracker(
+        kronos_engine = KronosEngine(
             symbol=live_feed.symbol,
             interval_seconds=interval_sec,
             settings=settings,
-            classifier=classifier,
+            policy=policy.engines["KRONOS"],
+            execution_manager=exec_mgr,
         )
-        tracker.evaluate_against_candles(buffer.to_dataframe())
-        state.eval_summary = tracker.summary()
+        chronos_engine = ChronosEngine(
+            symbol=live_feed.symbol,
+            interval_seconds=interval_sec,
+            settings=settings,
+            policy=policy.engines["CHRONOS"],
+            execution_manager=exec_mgr,
+        )
+        combined_engine = CombinedEngine(
+            decision_mode=settings.combined_decision_mode,
+            symbol=live_feed.symbol,
+            interval_seconds=interval_sec,
+            settings=settings,
+            policy=policy.engines["COMBINED"],
+            execution_manager=exec_mgr,
+        )
 
-        if demo_executor is not None:
-            acct = await demo_executor.get_demo_balance()
-            await demo_executor.validate_duration_for_symbol(live_feed.symbol, demo_duration)
-            state.demo_stats = demo_executor.get_stats()
+        # Evaluate any pending predictions against freshly loaded history
+        hist_df = buffer.to_dataframe()
+        kronos_engine.evaluate_closed_candles(hist_df)
+        chronos_engine.evaluate_closed_candles(hist_df)
+        combined_engine.evaluate_closed_candles(hist_df)
+
+        dispatcher = MarketDataDispatcher()
+
+        async def _evaluate_and_trade_snapshot(snap: MarketSnapshot, *, execute_trades: bool) -> None:
+            forecasts = await forecast_mgr.predict_all(snap, skip_if_busy=True)
+            k_fc = forecasts.get("kronos")
+            c_fc = forecasts.get("chronos")
+
+            if k_fc is not None:
+                state.kronos_forecast = k_fc
+                if execute_trades:
+                    await kronos_engine.process_forecast(k_fc)
+                else:
+                    kronos_engine.last_forecast = k_fc
+                    kronos_engine.pred_eval.record_forecast(k_fc)
+
+            if c_fc is not None:
+                state.chronos_forecast = c_fc
+                if execute_trades:
+                    await chronos_engine.process_forecast(c_fc)
+                else:
+                    chronos_engine.last_forecast = c_fc
+                    chronos_engine.pred_eval.record_forecast(c_fc)
+
+            if policy.engines["COMBINED"].enabled:
+                if execute_trades:
+                    dec, _ = await combined_engine.process_pair(k_fc, c_fc)
+                else:
+                    dec = combined_engine.decision_engine.decide(k_fc, c_fc)
+                    combined_engine.last_decision = dec
+                    combined_engine.pred_eval.record_combined_decision(dec)
+                state.combined_decision = dec
+
+            _sync_state_from_engines(state, exec_mgr, kronos_engine, chronos_engine, combined_engine)
             if not use_tui:
                 logger.info(
-                    "Demo execution active on account %s (balance=%.2f %s, stake=%.2f, duration=%ds)",
-                    acct.account_id,
-                    acct.balance,
-                    acct.currency,
-                    demo_stake,
-                    demo_duration,
+                    "Opp=%s | K=%s | C=%s | Comb=%s (%s)",
+                    snap.opportunity_id,
+                    k_fc.predicted_direction if k_fc else "--",
+                    c_fc.predicted_direction if c_fc else "--",
+                    state.combined_decision.decision if state.combined_decision else "--",
+                    state.combined_decision.reason if state.combined_decision else "",
                 )
 
-        # Generate initial baseline forecast from historical completed candles
-        if len(buffer) >= 8:
-            state.last_note = "Running initial Kronos forecast..."
-            if live_ctx:
-                live_ctx.update(build_dashboard_renderable(state))
-            init_forecast = await forecast_service.predict_async(
-                buffer.to_dataframe(),
-                symbol=live_feed.symbol,
-                interval_seconds=interval_sec,
-                context_length=hist_count,
-                prediction_length=pred_len,
-                sample_count=sample_count,
-                skip_if_busy=False,
-            )
-            if init_forecast is not None:
-                init_dir = classifier.classify(init_forecast.predicted_close, init_forecast.reference_close)
-                tracker.record_prediction(init_forecast, init_dir)
-                state.last_forecast = init_forecast
-                state.last_direction = init_dir
-                state.eval_summary = tracker.summary()
-                state.last_note = "Streaming live ticks..."
-                if not use_tui:
-                    logger.info(
-                        "Initial forecast %s: ref=%.6f pred_close=%.6f dir=%s latency=%.1fms",
-                        live_feed.symbol,
-                        init_forecast.reference_close,
-                        init_forecast.predicted_close,
-                        init_dir.direction,
-                        init_forecast.inference_latency_ms,
-                    )
+        # Wait until the currently running live candle closes before generating predictions
+        state.last_note = "Waiting for candle close..."
+        _sync_state_from_engines(state, exec_mgr, kronos_engine, chronos_engine, combined_engine)
+        _refresh_ui(force=True)
 
         closed_candles_seen = 0
+        last_settle_check = datetime.now(timezone.utc)
+
+        async def _handle_snapshot(snap: MarketSnapshot) -> None:
+            await exec_mgr.settle_due_contracts()
+            await _evaluate_and_trade_snapshot(snap, execute_trades=True)
+
+        dispatcher.subscribe(_handle_snapshot)
 
         async def _on_closed_candle(candle: Candle, buf: RollingCandleBuffer) -> None:
             nonlocal closed_candles_seen
@@ -286,77 +320,56 @@ async def run_live(args: argparse.Namespace) -> int:
             state.connection = client.connection_state
             state.historical_candles = len(buf)
             df_now = buf.to_dataframe()
-            settled = tracker.evaluate_against_candles(df_now)
-            state.eval_summary = tracker.summary()
-            if settled and not use_tui:
-                for item in settled:
-                    logger.info(
-                        "Evaluated prediction %s: pred=%s actual=%s correct=%s",
-                        item["prediction_timestamp"],
-                        item["predicted_direction"],
-                        item["actual_direction"],
-                        item["is_correct"],
-                    )
 
-            state.last_note = f"Candle closed {candle.timestamp.strftime('%H:%M:%S UTC')}; forecasting..."
-            if live_ctx:
-                live_ctx.update(build_dashboard_renderable(state))
+            kronos_engine.evaluate_closed_candles(df_now)
+            chronos_engine.evaluate_closed_candles(df_now)
+            combined_engine.evaluate_closed_candles(df_now)
 
-            forecast = await forecast_service.predict_async(
+            state.last_note = f"Candle closed {candle.timestamp.strftime('%H:%M:%S UTC')}; running models..."
+            _refresh_ui(force=True)
+
+            snap = MarketSnapshot.from_candles_df(
                 df_now,
                 symbol=live_feed.symbol,
                 interval_seconds=interval_sec,
-                context_length=hist_count,
                 prediction_length=pred_len,
-                sample_count=sample_count,
-                skip_if_busy=True,
             )
-            if forecast is not None:
-                sig = classifier.classify(forecast.predicted_close, forecast.reference_close)
-                tracker.record_prediction(forecast, sig)
-                state.last_forecast = forecast
-                state.last_direction = sig
-                state.eval_summary = tracker.summary()
-                state.last_note = f"Forecast updated at {datetime.now(timezone.utc).strftime('%H:%M:%S UTC')}"
-                if not use_tui:
-                    logger.info(
-                        "Closed %s %s close=%.6f -> pred_close=%.6f (%s) latency=%.1fms",
-                        live_feed.symbol,
-                        candle.timestamp.isoformat(),
-                        candle.close,
-                        forecast.predicted_close,
-                        sig.direction,
-                        forecast.inference_latency_ms,
-                    )
-
-                if demo_executor is not None:
-                    await demo_executor.settle_open_trades()
-                    order_res = await demo_executor.place_demo_trade(
-                        symbol=live_feed.symbol,
-                        direction=sig.direction,
-                        stake=demo_stake,
-                        duration_seconds=demo_duration,
-                        predicted_pct_change=sig.pct_change,
-                        client_order_key=f"{live_feed.symbol}:{interval_sec}:{forecast.prediction_timestamp.isoformat()}",
-                        prediction_timestamp=forecast.prediction_timestamp.isoformat(),
-                        reference_close=forecast.reference_close,
-                        predicted_close=forecast.predicted_close,
-                    )
-                    state.last_demo_trade = order_res
-                    state.demo_stats = demo_executor.get_stats()
-                    if not use_tui:
-                        logger.info("Demo trade result: %s", json.dumps(order_res, default=str))
+            await dispatcher.dispatch(snap)
+            state.last_note = f"Updated at {datetime.now(timezone.utc).strftime('%H:%M:%S UTC')}"
+            _refresh_ui(force=True)
 
             if args.max_candles and closed_candles_seen >= args.max_candles:
                 live_feed.stop()
 
         async def _on_tick(ts: datetime, price: float, _inc: Optional[Candle]) -> None:
+            nonlocal last_settle_check
             state.connection = client.connection_state
             state.ticks_received += 1
             state.latest_price = price
             state.latest_tick_ts = ts
+
+            now_utc = datetime.now(timezone.utc)
+            settled_any = False
+            if (now_utc - last_settle_check).total_seconds() >= 10.0:
+                last_settle_check = now_utc
+                if exec_mgr.aggregate_open_count() > 0:
+                    settled = await exec_mgr.settle_due_contracts()
+                    if settled:
+                        settled_any = True
+                        _sync_state_from_engines(state, exec_mgr, kronos_engine, chronos_engine, combined_engine)
+
             if live_ctx:
-                live_ctx.update(build_dashboard_renderable(state))
+                _refresh_ui(force=settled_any)
+
+        loop = asyncio.get_running_loop()
+
+        def _signal_handler() -> None:
+            state.last_note = "Shutting down gracefully..."
+            live_feed.stop()
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with contextlib.suppress(NotImplementedError):
+                loop.add_signal_handler(sig, _signal_handler)
 
         feed_task = asyncio.create_task(
             live_feed.run(
@@ -380,7 +393,8 @@ async def run_live(args: argparse.Namespace) -> int:
         live_feed.stop()
         if live_ctx is not None:
             live_ctx.stop()
-        forecast_service.close()
+            console.print(render_multi_model_dashboard(state))
+        forecast_mgr.close()
         await client.close()
 
 
@@ -394,11 +408,12 @@ async def run_backtest(args: argparse.Namespace) -> int:
     total_bars = int(args.total_candles or max(settings.historical_candle_count + 40, 500))
     ctx = int(args.context or settings.historical_candle_count)
     pred_len = int(args.pred_len or settings.prediction_length)
-    sample_count = int(args.samples or settings.sample_count)
     step = int(args.step or 5)
 
-    loaded = load_kronos_once(settings)
-    forecast_service = KronosForecastService(loaded, settings=settings)
+    mode = str(getattr(args, "mode", "all") or "all").lower()
+    model_keys = ["kronos"] if mode == "kronos" else (["chronos"] if mode == "chronos" else settings.enabled_model_list)
+    registry = PredictorRegistry()
+    predictors = registry.create_enabled(model_keys, settings)
 
     try:
         if args.csv_path:
@@ -419,21 +434,21 @@ async def run_backtest(args: argparse.Namespace) -> int:
                 )
                 logger.info("Fetched %d candles for %s (missing=%d)", len(df), resolved_sym, report.missing_intervals)
 
-        backtester = WalkForwardBacktester(forecast_service, settings=settings)
-        report_data = backtester.run(
+        bt = MultiModelWalkForwardBacktester(predictors, settings=settings)
+        report_data = bt.run(
             df,
             symbol=resolved_sym,
             interval_seconds=interval_sec,
             context_length=ctx,
             prediction_length=pred_len,
-            sample_count=sample_count,
             step=step,
             payout_rate=args.payout,
         )
         print(json.dumps(report_data, indent=2))
         return 0
     finally:
-        forecast_service.close()
+        for p in predictors.values():
+            p.unload_model()
 
 
 async def run_check(args: argparse.Namespace) -> int:
@@ -441,37 +456,33 @@ async def run_check(args: argparse.Namespace) -> int:
     settings.assert_research_only()
     configure_logging(settings.log_level, settings.logs_dir, console=True)
 
+    registry = PredictorRegistry()
+    predictors = registry.create_enabled(settings.enabled_model_list, settings)
+    mgr = ForecastManager(settings=settings, predictors=predictors, registry=registry)
     summary: Dict[str, Any] = {"config": settings.safe_summary()}
-    loaded = load_kronos_once(settings)
-    summary["model"] = {
-        "model_repo": loaded.model_repo,
-        "tokenizer_repo": loaded.tokenizer_repo,
-        "device": loaded.device,
-        "cuda_available": loaded.cuda_available,
-        "gpu_name": loaded.gpu_name,
-        "load_time_seconds": loaded.load_time_seconds,
-    }
-
-    # Official Kronos sample validation
-    sample_csv = settings.kronos_repo_dir / "tests" / "data" / "regression_input.csv"
-    service = KronosForecastService(loaded, settings=settings)
     try:
+        summary["models"] = mgr.load_all()
+        sample_csv = settings.kronos_repo_dir / "tests" / "data" / "regression_input.csv"
         if sample_csv.exists():
             sdf = pd.read_csv(sample_csv)
             sdf["timestamp"] = pd.to_datetime(sdf["timestamps"], utc=True)
-            s_res = service.predict_sync(
+            snap = MarketSnapshot.from_candles_df(
                 sdf.iloc[:400][["timestamp", "open", "high", "low", "close"]],
                 symbol="SAMPLE_REG",
                 interval_seconds=300,
-                context_length=400,
                 prediction_length=1,
-                sample_count=1,
             )
+            sample_res = await mgr.predict_all(snap, allow_expired=True)
             summary["official_sample_check"] = {
-                "ok": True,
-                "predicted_close": s_res.predicted_close,
-                "actual_close": float(sdf.iloc[400]["close"]),
-                "latency_ms": s_res.inference_latency_ms,
+                k: {
+                    "status": v.status.value,
+                    "predicted_price": v.predicted_price,
+                    "actual_close": float(sdf.iloc[400]["close"]),
+                    "direction": v.predicted_direction,
+                    "latency_ms": v.inference_latency_ms,
+                    "uncertainty": v.uncertainty,
+                }
+                for k, v in sample_res.items()
             }
 
         async with DerivWebSocketClient(settings=settings) as client:
@@ -484,34 +495,38 @@ async def run_check(args: argparse.Namespace) -> int:
                 drop_incomplete_last=True,
                 is_24_7=info.is_24_7,
             )
-            d_res = service.predict_sync(
+            live_snap = MarketSnapshot.from_candles_df(
                 df,
                 symbol=info.symbol,
                 interval_seconds=settings.candle_interval_seconds,
-                context_length=settings.historical_candle_count,
                 prediction_length=settings.prediction_length,
-                sample_count=settings.sample_count,
             )
+            live_res = await mgr.predict_all(live_snap)
             summary["deriv_live_check"] = {
-                "ok": not df.empty,
                 "symbol": info.symbol,
                 "display_name": info.display_name,
                 "candles_fetched": len(df),
                 "missing_intervals": val_report.missing_intervals,
-                "reference_close": d_res.reference_close,
-                "predicted_close": d_res.predicted_close,
-                "latency_ms": d_res.inference_latency_ms,
+                "forecasts": {
+                    k: {
+                        "status": v.status.value,
+                        "reference_price": v.reference_price,
+                        "predicted_price": v.predicted_price,
+                        "direction": v.predicted_direction,
+                        "latency_ms": v.inference_latency_ms,
+                    }
+                    for k, v in live_res.items()
+                },
             }
-            if settings.effective_deriv_token and settings.deriv_app_id:
-                try:
-                    summary["deriv_demo_account"] = await client.check_demo_account_readonly()
-                except Exception as exc:
-                    summary["deriv_demo_account"] = {"ok": False, "error": redact_sensitive(str(exc))}
+
+            exec_mgr = ExecutionManager(settings=settings, public_client=client)
+            await exec_mgr.startup_initialize(verify_account=True)
+            summary["deriv_demo_account"] = exec_mgr.shared_account_summary()
 
         print(json.dumps(summary, indent=2, default=str))
         return 0
     finally:
-        service.close()
+        mgr.close()
 
 
 async def run_symbols(args: argparse.Namespace) -> int:
@@ -533,7 +548,7 @@ async def run_demo_check(args: argparse.Namespace) -> int:
 
     symbol = args.symbol or settings.deriv_symbol or "R_100"
     stake = float(args.stake or settings.demo_stake)
-    duration = int(args.duration or settings.demo_duration_seconds or settings.candle_interval_seconds)
+    duration = int(args.duration or settings.effective_duration_seconds)
 
     async with DerivWebSocketClient(settings=settings) as client:
         info = await client.resolve_symbol(symbol)
@@ -573,11 +588,11 @@ async def run_demo_trade(args: argparse.Namespace) -> int:
     symbol_arg = args.symbol or settings.deriv_symbol or "R_100"
     stake = float(args.stake or settings.demo_stake)
     interval_sec = int(args.interval or settings.candle_interval_seconds)
-    duration = int(args.duration or settings.demo_duration_seconds or interval_sec)
+    duration = int(args.duration or settings.effective_duration_seconds or interval_sec)
 
     async with DerivWebSocketClient(settings=settings) as client:
         info = await client.resolve_symbol(symbol_arg)
-        executor = DerivDemoExecutor(settings=settings, public_client=client)
+        executor = DerivDemoExecutor(settings=settings, public_client=client, engine_id="KRONOS")
 
         pred_close: Optional[float] = None
         ref_close: Optional[float] = None
@@ -586,42 +601,29 @@ async def run_demo_trade(args: argparse.Namespace) -> int:
         direction = args.direction
 
         if args.auto or not direction:
-            loaded = load_kronos_once(settings)
-            service = KronosForecastService(loaded, settings=settings)
+            registry = PredictorRegistry()
+            predictor = registry.create("kronos", settings)
+            predictor.load_model()
             try:
                 fetcher = DerivHistoricalFetcher(client)
                 df, _ = await fetcher.fetch_candles(
                     info.symbol,
                     interval_seconds=interval_sec,
-                    count=settings.historical_candle_count,
+                    count=settings.effective_kronos_context,
                     drop_incomplete_last=True,
                     is_24_7=info.is_24_7,
                 )
-                forecast = service.predict_sync(
-                    df,
-                    symbol=info.symbol,
-                    interval_seconds=interval_sec,
-                    context_length=settings.historical_candle_count,
-                    prediction_length=1,
-                    sample_count=settings.sample_count,
-                )
-                clf = DirectionClassifier(settings.direction_neutral_threshold_pct)
-                sig = clf.classify(forecast.predicted_close, forecast.reference_close)
-                direction = sig.direction
-                pred_close = forecast.predicted_close
-                ref_close = forecast.reference_close
-                pred_ts_iso = forecast.prediction_timestamp.isoformat()
-                pct_change = sig.pct_change
-                logger.info(
-                    "Kronos signal for %s: ref=%.6f pred_close=%.6f -> %s (%.5f%%)",
-                    info.symbol,
-                    ref_close,
-                    pred_close,
-                    direction,
-                    pct_change * 100.0,
-                )
+                snap = MarketSnapshot.from_candles_df(df, symbol=info.symbol, interval_seconds=interval_sec, prediction_length=1)
+                mgr = ForecastManager(settings=settings, predictors={"kronos": predictor}, registry=registry)
+                res = (await mgr.predict_all(snap, skip_if_busy=False))["kronos"]
+                mgr.close()
+                direction = str(res.predicted_direction or "NEUTRAL")
+                pred_close = res.predicted_price
+                ref_close = res.reference_price
+                pred_ts_iso = res.target_candle_open_ts.isoformat()
+                pct_change = float(res.predicted_pct_change or 0.0)
             finally:
-                service.close()
+                predictor.unload_model()
 
         result = await executor.place_demo_trade(
             symbol=info.symbol,
@@ -648,59 +650,64 @@ async def run_demo_trade(args: argparse.Namespace) -> int:
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Kronos AI Binary Trading Research System")
+    parser = argparse.ArgumentParser(description="BinaryBot Multi-Model AI Forecasting & Deriv Demo System")
     sub = parser.add_subparsers(dest="command")
 
-    live_p = sub.add_parser("live", help="Run live Deriv tick feed, Kronos inference, and terminal dashboard")
+    live_p = sub.add_parser("live", help="Run live multi-model Deriv feed, engines, and terminal dashboard")
     live_p.add_argument("--symbol", default=None, help="Deriv symbol (e.g. R_100, frxEURUSD) or alias (EUR/USD)")
     live_p.add_argument("--interval", type=int, default=None, help="Candle interval in seconds (30, 60, 300)")
-    live_p.add_argument("--candles", type=int, default=None, help="Initial historical candle count (default 400)")
+    live_p.add_argument("--candles", type=int, default=None, help="Historical candle count (default 400)")
     live_p.add_argument("--pred-len", type=int, default=None, help="Prediction length in candles")
-    live_p.add_argument("--samples", type=int, default=None, help="Kronos sample_count")
+    live_p.add_argument("--mode", default="all", choices=["all", "kronos", "chronos", "combined"], help="Engine execution mode")
+    live_p.add_argument("--forecast-only", "--no-trade", dest="forecast_only", action="store_true", help="Forecast and evaluate without placing demo trades")
+    live_p.add_argument("--demo-trade", action="store_true", help="Enable demo contract execution")
+    live_p.add_argument("--stake", type=float, default=None, help="Override demo stake (USD)")
+    live_p.add_argument("--duration", type=int, default=None, help="Override demo contract duration in seconds")
     live_p.add_argument("--max-ticks", type=int, default=None, help="Stop after N live ticks")
     live_p.add_argument("--max-candles", type=int, default=None, help="Stop after N closed candles")
     live_p.add_argument("--duration-seconds", type=int, default=None, help="Stop after N seconds")
     live_p.add_argument("--no-dashboard", action="store_true", help="Disable Rich TUI and log plain lines")
-    live_p.add_argument("--demo-trade", action="store_true", help="Place risk-checked DEMO contracts on closed candles")
-    live_p.add_argument("--stake", type=float, default=None, help="Demo contract stake (USD)")
-    live_p.add_argument("--duration", type=int, default=None, help="Demo contract duration in seconds")
 
-    bt_p = sub.add_parser("backtest", help="Run strict walk-forward historical evaluation")
+    bt_p = sub.add_parser("backtest", help="Run strict walk-forward multi-model historical evaluation")
     bt_p.add_argument("--symbol", default=None, help="Deriv symbol or alias")
     bt_p.add_argument("--interval", type=int, default=None, help="Candle interval in seconds")
     bt_p.add_argument("--total-candles", type=int, default=None, help="Total historical candles to fetch")
-    bt_p.add_argument("--context", type=int, default=None, help="Kronos lookback context length")
+    bt_p.add_argument("--context", type=int, default=None, help="Lookback context length")
     bt_p.add_argument("--pred-len", type=int, default=None, help="Prediction horizon steps")
-    bt_p.add_argument("--samples", type=int, default=None, help="Kronos sample_count")
+    bt_p.add_argument("--mode", default="all", choices=["all", "kronos", "chronos"], help="Models to evaluate")
     bt_p.add_argument("--step", type=int, default=5, help="Walk-forward stride in bars")
-    bt_p.add_argument("--payout", type=float, default=None, help="Simulated binary payout rate (e.g. 0.80)")
+    bt_p.add_argument("--payout", type=float, default=None, help="Simulated binary payout rate")
     bt_p.add_argument("--csv-path", default=None, help="Optional local CSV instead of live Deriv fetch")
 
-    chk_p = sub.add_parser("check", help="Validate config, Kronos model, sample inference, and Deriv connectivity")
+    chk_p = sub.add_parser("check", help="Validate config, Kronos & Chronos models, and Deriv demo account")
     chk_p.add_argument("--symbol", default=None, help="Optional Deriv symbol to probe")
 
     sym_p = sub.add_parser("symbols", help="List dynamically discovered Deriv symbols")
-    sym_p.add_argument("--markets", nargs="+", default=None, help="Markets to list (e.g. forex synthetic_index)")
-    sym_p.add_argument("--open-only", action="store_true", help="Show only currently open symbols")
+    sym_p.add_argument("--markets", nargs="+", default=None, help="Markets to list")
+    sym_p.add_argument("--open-only", action="store_true", help="Show only open symbols")
 
     dchk_p = sub.add_parser("demo-check", help="Check Deriv demo account balance and dry-run proposal")
-    dchk_p.add_argument("--symbol", default=None, help="Deriv symbol (e.g. R_100, frxEURUSD)")
-    dchk_p.add_argument("--direction", default="CALL", choices=["CALL", "PUT", "UP", "DOWN"], help="Proposal direction")
-    dchk_p.add_argument("--stake", type=float, default=None, help="Stake amount")
-    dchk_p.add_argument("--duration", type=int, default=None, help="Duration in seconds (e.g. 60, 900)")
+    dchk_p.add_argument("--symbol", default=None, help="Deriv symbol")
+    dchk_p.add_argument("--direction", default="CALL", choices=["CALL", "PUT", "UP", "DOWN"])
+    dchk_p.add_argument("--stake", type=float, default=None)
+    dchk_p.add_argument("--duration", type=int, default=None)
 
     dtrade_p = sub.add_parser("demo-trade", help="Place a single risk-checked DEMO trade on Deriv")
-    dtrade_p.add_argument("--symbol", default=None, help="Deriv symbol (default R_100)")
-    dtrade_p.add_argument("--direction", default=None, choices=["CALL", "PUT", "UP", "DOWN"], help="Manual direction (omit or pass --auto for Kronos)")
-    dtrade_p.add_argument("--auto", action="store_true", help="Use live Kronos forecast direction")
-    dtrade_p.add_argument("--interval", type=int, default=None, help="Candle interval for Kronos forecast")
-    dtrade_p.add_argument("--stake", type=float, default=None, help="Demo stake amount (USD)")
-    dtrade_p.add_argument("--duration", type=int, default=None, help="Contract duration in seconds")
-    dtrade_p.add_argument("--wait-settle", action="store_true", help="Wait for contract expiry and fetch settled PnL")
+    dtrade_p.add_argument("--symbol", default=None)
+    dtrade_p.add_argument("--direction", default=None, choices=["CALL", "PUT", "UP", "DOWN"])
+    dtrade_p.add_argument("--auto", action="store_true")
+    dtrade_p.add_argument("--interval", type=int, default=None)
+    dtrade_p.add_argument("--stake", type=float, default=None)
+    dtrade_p.add_argument("--duration", type=int, default=None)
+    dtrade_p.add_argument("--wait-settle", action="store_true")
+
+    sub.add_parser("migrate-data", help="Migrate legacy single-model Kronos data into multi-engine ledgers")
+    rst_p = sub.add_parser("reset-data", help="Clear saved predictions, trades, evaluations, and historical CSVs for a fresh start")
+    rst_p.add_argument("--keep-historical", action="store_true", help="Keep cached historical/live candle CSVs")
+    rst_p.add_argument("--include-logs", action="store_true", help="Also remove files in logs/")
 
     args = parser.parse_args(argv)
     if args.command is None:
-        # Default to live mode with default arguments
         ns = live_p.parse_args([])
         ns.command = "live"
         return ns
@@ -723,6 +730,18 @@ def main(argv: Optional[list[str]] = None) -> int:
             return asyncio.run(run_demo_check(args))
         if cmd == "demo-trade":
             return asyncio.run(run_demo_trade(args))
+        if cmd == "migrate-data":
+            res = migrate_legacy_kronos_data(get_settings())
+            print(json.dumps(res, indent=2))
+            return 0
+        if cmd == "reset-data":
+            res = reset_saved_data(
+                get_settings(),
+                include_historical=not bool(getattr(args, "keep_historical", False)),
+                include_logs=bool(getattr(args, "include_logs", False)),
+            )
+            print(json.dumps(res, indent=2))
+            return 0
         return 1
     except KeyboardInterrupt:
         return 0
